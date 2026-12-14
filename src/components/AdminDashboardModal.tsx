@@ -38,6 +38,7 @@ import {
   fetchAllUsersAdmin,
   fetchMovieEpisodes,
   fetchMovieParts,
+  purgeOrphanedNotificationsAdmin,
   revokeUserSubscriptionAdmin,
   saveAppSettingsAdmin,
   saveCategoryAdmin,
@@ -47,10 +48,12 @@ import {
   toggleUserAccountStatusAdmin,
 } from '../lib/cinemaService';
 import {
+  detectStreamSourceLabel,
   formatTzs,
-  resolveMediaImageUrl,
+  getEffectivePassDetails,
   TZS_SUBSCRIPTION_PLANS,
 } from '../lib/mediaUtils';
+import { ResolvedImage } from './ResolvedImage';
 
 interface AdminDashboardModalProps {
   isOpen: boolean;
@@ -98,6 +101,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [activeTab, setActiveTab] = useState<AdminTab>('movies');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [movieSearch, setMovieSearch] = useState('');
+  const [movieVisibilityFilter, setMovieVisibilityFilter] = useState<
+    'all' | 'live' | 'hidden'
+  >('all');
+  const [confirmDeleteMovieId, setConfirmDeleteMovieId] = useState<string | null>(
+    null
+  );
 
   // Movie Editor
   const [editingMovieId, setEditingMovieId] = useState<string | null>(null);
@@ -150,10 +159,22 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [notifMovieId, setNotifMovieId] = useState('');
 
   // Settings
-  const [settingsForm, setSettingsForm] = useState<AppSettings>(settings);
+  const [settingsForm, setSettingsForm] = useState<AppSettings>({
+    ...settings,
+    subscriptionPlans:
+      settings.subscriptionPlans && settings.subscriptionPlans.length > 0
+        ? settings.subscriptionPlans
+        : TZS_SUBSCRIPTION_PLANS,
+  });
 
   useEffect(() => {
-    setSettingsForm(settings);
+    setSettingsForm({
+      ...settings,
+      subscriptionPlans:
+        settings.subscriptionPlans && settings.subscriptionPlans.length > 0
+          ? settings.subscriptionPlans
+          : TZS_SUBSCRIPTION_PLANS,
+    });
   }, [settings]);
 
   const notifyStatus = (msg: string) => {
@@ -256,6 +277,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         seasonCount: Number(movieForm.seasonCount) || 1,
         djName: movieForm.djName.trim() || 'DJ World',
         qualityLabel: movieForm.qualityLabel,
+        bunnyVideoId: existing?.bunnyVideoId,
+        bunnyLibraryId: existing?.bunnyLibraryId,
+        bunnyVideoStatus: existing?.bunnyVideoStatus,
       });
       setShowMovieForm(false);
       notifyStatus(editingMovieId ? 'Title updated.' : 'Title added to catalog.');
@@ -358,7 +382,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     notifyStatus('Part saved.');
   };
 
+  const liveMoviesCount = movies.filter((m) => m.isPublished).length;
+  const hiddenMoviesCount = movies.length - liveMoviesCount;
+
   const filteredMovies = movies.filter((m) => {
+    if (movieVisibilityFilter === 'live' && !m.isPublished) return false;
+    if (movieVisibilityFilter === 'hidden' && m.isPublished) return false;
     const q = movieSearch.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -486,43 +515,82 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 </button>
               </div>
 
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    ['all', `All (${movies.length})`],
+                    ['live', `Live (${liveMoviesCount})`],
+                    ['hidden', `Hidden / Drafts (${hiddenMoviesCount})`],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setMovieVisibilityFilter(id)}
+                    className={`min-h-[36px] rounded-lg px-3.5 py-1 text-xs font-semibold transition-colors ${
+                      movieVisibilityFilter === id
+                        ? 'bg-[#E5B84B] text-[#0A0A0E]'
+                        : 'border border-white/10 bg-[#13141A] text-white/70 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {filteredMovies.map((m) => {
-                  const poster = resolveMediaImageUrl(m.posterUrl);
+                  const sourceLabel = detectStreamSourceLabel(m.streamUrl);
                   return (
                     <div
                       key={m.id}
-                      className="flex items-start gap-3.5 rounded-2xl border border-white/10 bg-[#13141A] p-3.5"
+                      className={`flex items-start gap-3.5 rounded-2xl border p-3.5 ${
+                        m.isPublished
+                          ? 'border-white/10 bg-[#13141A]'
+                          : 'border-amber-500/25 bg-[#13141A]/75'
+                      }`}
                     >
                       <div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg bg-white/5 border border-white/10">
-                        {poster ? (
-                          <img
-                            src={poster}
-                            alt={m.title}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center">
-                            <Film className="w-5 h-5 text-white/30" />
-                          </div>
-                        )}
+                        <ResolvedImage
+                          src={m.posterUrl}
+                          alt={m.title}
+                          className="h-full w-full object-cover"
+                          fallback={
+                            <div className="flex h-full w-full items-center justify-center">
+                              <Film className="w-5 h-5 text-white/30" />
+                            </div>
+                          }
+                        />
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <h3 className="text-sm font-bold text-white truncate">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="text-sm font-bold text-white truncate max-w-[210px]">
                             {m.title}
                           </h3>
-                          {!m.isPublished && (
-                            <span className="text-[11px] font-semibold text-amber-400">
-                              Draft
-                            </span>
-                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              m.isDeleted
+                                ? 'bg-red-500/20 text-red-300'
+                                : m.isPublished
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {m.isDeleted
+                              ? 'Deleted'
+                              : m.isPublished
+                                ? 'Live'
+                                : 'Draft'}
+                          </span>
+                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-white/75">
+                            {sourceLabel}
+                          </span>
                         </div>
                         <p className="mt-0.5 text-xs text-white/60 truncate">
                           {m.contentType.toUpperCase()} · {m.djName} ·{' '}
                           {m.qualityLabel} · {m.releaseYear}
+                          {m.requiresSubscription ? ' · VIP Pass' : ' · Free'}
                         </p>
                         <div className="mt-3 flex flex-wrap items-center gap-2">
                           <button
@@ -534,22 +602,59 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                           </button>
                           <button
                             type="button"
+                            onClick={async () => {
+                              await saveMovieAdmin(m.id, {
+                                ...m,
+                                isPublished: !m.isPublished,
+                              });
+                              notifyStatus(
+                                m.isPublished
+                                  ? `Unpublished "${m.title}".`
+                                  : `Published "${m.title}".`
+                              );
+                            }}
+                            className="min-h-[36px] rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs font-semibold text-white/85 hover:bg-white/10"
+                          >
+                            {m.isPublished ? 'Unpublish' : 'Publish'}
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openManageSubItems(m)}
                             className="min-h-[36px] inline-flex items-center gap-1 rounded-lg border border-[#E5B84B]/30 bg-[#E5B84B]/10 px-3 py-1 text-xs font-semibold text-[#E5B84B] hover:bg-[#E5B84B]/20"
                           >
                             <ListVideo className="w-3.5 h-3.5" />
                             <span>Episodes / Parts</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await deleteMovieAdmin(m.id);
-                              notifyStatus(`Deleted "${m.title}".`);
-                            }}
-                            className="min-h-[36px] rounded-lg border border-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-400 hover:bg-red-500/15"
-                          >
-                            Delete
-                          </button>
+                          {confirmDeleteMovieId === m.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await deleteMovieAdmin(m.id);
+                                  setConfirmDeleteMovieId(null);
+                                  notifyStatus(`Deleted "${m.title}".`);
+                                }}
+                                className="min-h-[36px] rounded-lg bg-red-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-red-500"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteMovieId(null)}
+                                className="min-h-[36px] rounded-lg border border-white/15 px-2.5 py-1 text-xs font-semibold text-white/75"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteMovieId(m.id)}
+                              className="min-h-[36px] rounded-lg border border-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-400 hover:bg-red-500/15"
+                            >
+                              Delete
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -677,14 +782,26 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   </button>
                 </div>
 
-                {subsList.filter((s) => s.status !== 'active').length === 0 ? (
+                {subsList.filter(
+                  (s) =>
+                    !s.paymentVerified &&
+                    !['active', 'approved', 'paid', 'completed'].includes(
+                      s.status.toLowerCase()
+                    )
+                ).length === 0 ? (
                   <p className="text-xs text-white/55 rounded-2xl border border-white/10 bg-[#13141A] p-4">
                     No pending subscription requests right now.
                   </p>
                 ) : (
                   <div className="space-y-2.5">
                     {subsList
-                      .filter((s) => s.status !== 'active')
+                      .filter(
+                        (s) =>
+                          !s.paymentVerified &&
+                          !['active', 'approved', 'paid', 'completed'].includes(
+                            s.status.toLowerCase()
+                          )
+                      )
                       .map((sub) => (
                         <div
                           key={sub.id}
@@ -703,6 +820,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                               <span className="font-mono">
                                 {sub.paymentReference || 'N/A'}
                               </span>
+                              {sub.paymentMethod ? ` · ${sub.paymentMethod}` : ''}
+                              {sub.phoneNumber ? ` · ${sub.phoneNumber}` : ''}
                             </p>
                           </div>
                           <button
@@ -751,80 +870,95 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   <p className="text-sm text-white/55">Loading users...</p>
                 ) : (
                   <div className="space-y-3">
-                    {filteredUsers.map((u) => (
-                      <div
-                        key={u.userId}
-                        className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#13141A] p-4"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-white truncate">
-                            {u.displayName || 'Unnamed User'}{' '}
-                            <span className="font-normal text-white/55">
-                              ({u.email})
-                            </span>
-                          </p>
-                          <p className="mt-0.5 text-xs text-white/55 font-mono truncate">
-                            UID: {u.userId} · Pass: {u.subscriptionStatus} ·
-                            Account: {u.accountStatus}
-                          </p>
-                        </div>
+                    {filteredUsers.map((u) => {
+                      const userSubs = subsList.filter(
+                        (s) => s.userId === u.userId
+                      );
+                      const passInfo = getEffectivePassDetails(u, userSubs);
+                      const activePlans =
+                        settingsForm.subscriptionPlans &&
+                        settingsForm.subscriptionPlans.length > 0
+                          ? settingsForm.subscriptionPlans
+                          : TZS_SUBSCRIPTION_PLANS;
 
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {TZS_SUBSCRIPTION_PLANS.map((plan) => (
+                      return (
+                        <div
+                          key={u.userId}
+                          className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#13141A] p-4"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">
+                              {u.displayName || 'Unnamed User'}{' '}
+                              <span className="font-normal text-white/55">
+                                ({u.email})
+                              </span>
+                            </p>
+                            <p className="mt-0.5 text-xs text-white/55 font-mono truncate">
+                              UID: {u.userId} · Pass:{' '}
+                              {passInfo.isActive
+                                ? `ACTIVE (${passInfo.planName})`
+                                : u.subscriptionStatus}{' '}
+                              · Account: {u.accountStatus}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {activePlans.map((plan) => (
+                              <button
+                                key={plan.planId}
+                                type="button"
+                                onClick={async () => {
+                                  await activateSubscriptionAdmin(
+                                    null,
+                                    { userId: u.userId, email: u.email },
+                                    plan
+                                  );
+                                  await loadUsersAndSubs();
+                                  notifyStatus(
+                                    `Activated ${plan.planName} for ${u.email}`
+                                  );
+                                }}
+                                className="min-h-[38px] rounded-lg border border-[#E5B84B]/30 bg-[#E5B84B]/10 px-3 py-1 text-xs font-semibold text-[#E5B84B] hover:bg-[#E5B84B]/20 whitespace-nowrap"
+                              >
+                                + {plan.durationDays}d ({formatTzs(plan.priceTzs)})
+                              </button>
+                            ))}
+
+                            {passInfo.isActive && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await revokeUserSubscriptionAdmin(u.userId);
+                                  await loadUsersAndSubs();
+                                  notifyStatus(`Revoked pass for ${u.email}`);
+                                }}
+                                className="min-h-[38px] rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs font-semibold text-white/80 hover:bg-white/10"
+                              >
+                                Revoke Pass
+                              </button>
+                            )}
+
                             <button
-                              key={plan.planId}
                               type="button"
                               onClick={async () => {
-                                await activateSubscriptionAdmin(
-                                  null,
-                                  { userId: u.userId, email: u.email },
-                                  plan
-                                );
+                                const next =
+                                  u.accountStatus === 'suspended'
+                                    ? 'active'
+                                    : 'suspended';
+                                await toggleUserAccountStatusAdmin(u.userId, next);
                                 await loadUsersAndSubs();
-                                notifyStatus(
-                                  `Activated ${plan.planName} for ${u.email}`
-                                );
+                                notifyStatus(`Account set to ${next}`);
                               }}
-                              className="min-h-[38px] rounded-lg border border-[#E5B84B]/30 bg-[#E5B84B]/10 px-3 py-1 text-xs font-semibold text-[#E5B84B] hover:bg-[#E5B84B]/20 whitespace-nowrap"
+                              className="min-h-[38px] rounded-lg border border-red-500/20 px-3 py-1 text-xs font-semibold text-red-400 hover:bg-red-500/15"
                             >
-                              + {plan.durationDays}d ({formatTzs(plan.priceTzs)})
+                              {u.accountStatus === 'suspended'
+                                ? 'Unsuspend'
+                                : 'Suspend'}
                             </button>
-                          ))}
-
-                          {u.subscriptionStatus === 'active' && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                await revokeUserSubscriptionAdmin(u.userId);
-                                await loadUsersAndSubs();
-                                notifyStatus(`Revoked pass for ${u.email}`);
-                              }}
-                              className="min-h-[38px] rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs font-semibold text-white/80 hover:bg-white/10"
-                            >
-                              Revoke Pass
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const next =
-                                u.accountStatus === 'suspended'
-                                  ? 'active'
-                                  : 'suspended';
-                              await toggleUserAccountStatusAdmin(u.userId, next);
-                              await loadUsersAndSubs();
-                              notifyStatus(`Account set to ${next}`);
-                            }}
-                            className="min-h-[38px] rounded-lg border border-red-500/20 px-3 py-1 text-xs font-semibold text-red-400 hover:bg-red-500/15"
-                          >
-                            {u.accountStatus === 'suspended'
-                              ? 'Unsuspend'
-                              : 'Suspend'}
-                          </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -918,14 +1052,57 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 </button>
               </form>
 
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 p-4">
+                <div>
+                  <p className="text-xs sm:text-sm font-bold text-white">
+                    Safisha Notifications za Movie Zilizofutwa
+                  </p>
+                  <p className="text-xs text-white/65 mt-0.5">
+                    Huondoa notification zote za zamani zinazoelekeza kwenye movie au series ambazo zimeshafutwa.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const validIds = new Set(
+                      movies.filter((m) => m.isPublished).map((m) => m.id)
+                    );
+                    const removed = await purgeOrphanedNotificationsAdmin(validIds);
+                    notifyStatus(
+                      removed > 0
+                        ? `Removed ${removed} orphaned notifications.`
+                        : 'No orphaned notifications found.'
+                    );
+                  }}
+                  className="min-h-[40px] rounded-xl border border-[#E5B84B]/40 bg-[#E5B84B] px-4 py-2 text-xs font-bold text-[#0A0A0E] hover:bg-[#d4a537] whitespace-nowrap"
+                >
+                  Purge Orphaned Notifications
+                </button>
+              </div>
+
               <div className="space-y-2.5">
-                {notifications.map((n) => (
+                {notifications.map((n) => {
+                  const isMissingMovie = Boolean(
+                    n.movieId && !movies.some((m) => m.id === n.movieId && m.isPublished)
+                  );
+                  return (
                   <div
                     key={n.id}
-                    className="flex items-start justify-between gap-4 rounded-2xl border border-white/10 bg-[#13141A] p-4"
+                    className={`flex items-start justify-between gap-4 rounded-2xl border p-4 ${
+                      isMissingMovie
+                        ? 'border-red-500/20 bg-[#13141A]/70'
+                        : 'border-white/10 bg-[#13141A]'
+                    }`}
                   >
                     <div>
-                      <p className="text-sm font-bold text-white">{n.title}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-white">{n.title}</p>
+                        {isMissingMovie && (
+                          <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-300">
+                            Deleted Movie
+                          </span>
+                        )}
+                      </div>
                       <p className="mt-1 text-xs text-white/65">{n.message}</p>
                       <p className="mt-1 text-[11px] text-white/45">
                         Target: {n.targetUserId || 'All Users'}
@@ -943,7 +1120,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1004,9 +1182,16 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                     className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
                   >
                     <option value="">Auto (First isFeatured title)</option>
+                    {settingsForm.featuredMovieId &&
+                      !movies.some((m) => m.id === settingsForm.featuredMovieId) && (
+                        <option value={settingsForm.featuredMovieId}>
+                          Missing / Deleted ({settingsForm.featuredMovieId})
+                        </option>
+                      )}
                     {movies.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.title}
+                        {!m.isPublished ? ' (Draft)' : ''}
                       </option>
                     ))}
                   </select>
@@ -1059,6 +1244,198 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                     }
                     className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
                   />
+                </div>
+              </div>
+
+              {/* Payment Code / Lipa Namba & TZS Plans */}
+              <div className="border-t border-white/10 pt-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-[#E5B84B]">
+                    Malipo &amp; Vifurushi (Lipa Namba &amp; Bei za TZS)
+                  </h3>
+                  <p className="text-xs text-white/55 mt-0.5">
+                    Weka namba ya malipo (Lipa Namba / Namba ya Simu) na bei za vifurushi kama zilivyo kwenye Android app.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-white/65 mb-1.5">
+                      Lipa Namba / Payment Code
+                    </label>
+                    <input
+                      type="text"
+                      value={settingsForm.lipaNamba || ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          lipaNamba: e.target.value,
+                        })
+                      }
+                      placeholder="e.g. 55667788 au 07XX XXX XXX"
+                      className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-white/65 mb-1.5">
+                      Jina la Akaunti ya Malipo
+                    </label>
+                    <input
+                      type="text"
+                      value={settingsForm.paymentAccountName || ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          paymentAccountName: e.target.value,
+                        })
+                      }
+                      placeholder="e.g. WORLD MOVIE"
+                      className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-white/65 mb-1.5">
+                      Mitandao / Njia ya Malipo
+                    </label>
+                    <input
+                      type="text"
+                      value={settingsForm.paymentNetwork || ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          paymentNetwork: e.target.value,
+                        })
+                      }
+                      placeholder="M-Pesa / Mixx by Yas / Airtel Money / HaloPesa"
+                      className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-white/65 mb-1.5">
+                      WhatsApp Support Number
+                    </label>
+                    <input
+                      type="text"
+                      value={settingsForm.whatsappNumber || ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          whatsappNumber: e.target.value,
+                        })
+                      }
+                      placeholder="+2557XXXXXXXX"
+                      className="h-11 w-full rounded-xl border border-white/10 bg-[#0A0A0E] px-4 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-white/65 mb-1.5">
+                      Maelekezo ya Malipo (Optional)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={settingsForm.paymentInstructions || ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          paymentInstructions: e.target.value,
+                        })
+                      }
+                      placeholder="Mfano: Piga *150*00# -> Lipa kwa M-Pesa -> Weka Lipa Namba..."
+                      className="w-full rounded-xl border border-white/10 bg-[#0A0A0E] p-3 text-sm text-white focus:border-[#E5B84B] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Editable Plans */}
+                <div className="space-y-2.5">
+                  <p className="text-xs font-semibold text-white/75">
+                    Bei za Vifurushi (TZS Plans)
+                  </p>
+                  <div className="space-y-2">
+                    {(
+                      settingsForm.subscriptionPlans || TZS_SUBSCRIPTION_PLANS
+                    ).map((plan, idx) => (
+                      <div
+                        key={plan.planId}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 rounded-xl border border-white/10 bg-[#0A0A0E] p-3"
+                      >
+                        <input
+                          type="text"
+                          value={plan.planName}
+                          onChange={(e) => {
+                            const next = [
+                              ...(settingsForm.subscriptionPlans ||
+                                TZS_SUBSCRIPTION_PLANS),
+                            ];
+                            next[idx] = { ...plan, planName: e.target.value };
+                            setSettingsForm({
+                              ...settingsForm,
+                              subscriptionPlans: next,
+                            });
+                          }}
+                          placeholder="Plan Name"
+                          className="sm:col-span-5 h-10 rounded-lg border border-white/10 bg-[#13141A] px-3 text-xs text-white"
+                        />
+                        <input
+                          type="number"
+                          value={plan.priceTzs}
+                          onChange={(e) => {
+                            const next = [
+                              ...(settingsForm.subscriptionPlans ||
+                                TZS_SUBSCRIPTION_PLANS),
+                            ];
+                            next[idx] = {
+                              ...plan,
+                              priceTzs: Number(e.target.value) || 0,
+                            };
+                            setSettingsForm({
+                              ...settingsForm,
+                              subscriptionPlans: next,
+                            });
+                          }}
+                          placeholder="Price TZS"
+                          className="sm:col-span-3 h-10 rounded-lg border border-white/10 bg-[#13141A] px-3 text-xs text-white"
+                        />
+                        <input
+                          type="number"
+                          value={plan.durationDays}
+                          onChange={(e) => {
+                            const next = [
+                              ...(settingsForm.subscriptionPlans ||
+                                TZS_SUBSCRIPTION_PLANS),
+                            ];
+                            next[idx] = {
+                              ...plan,
+                              durationDays: Number(e.target.value) || 1,
+                            };
+                            setSettingsForm({
+                              ...settingsForm,
+                              subscriptionPlans: next,
+                            });
+                          }}
+                          placeholder="Days"
+                          className="sm:col-span-2 h-10 rounded-lg border border-white/10 bg-[#13141A] px-3 text-xs text-white"
+                        />
+                        <input
+                          type="text"
+                          value={plan.badge || ''}
+                          onChange={(e) => {
+                            const next = [
+                              ...(settingsForm.subscriptionPlans ||
+                                TZS_SUBSCRIPTION_PLANS),
+                            ];
+                            next[idx] = { ...plan, badge: e.target.value };
+                            setSettingsForm({
+                              ...settingsForm,
+                              subscriptionPlans: next,
+                            });
+                          }}
+                          placeholder="Badge"
+                          className="sm:col-span-2 h-10 rounded-lg border border-white/10 bg-[#13141A] px-3 text-xs text-white"
+                        />
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
 

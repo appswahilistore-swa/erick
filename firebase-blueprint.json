@@ -26,7 +26,12 @@
         "partCount": { "type": "number" },
         "seasonCount": { "type": "number" },
         "djName": { "type": "string", "maxLength": 80 },
-        "qualityLabel": { "type": "string", "enum": ["FHD", "HD", "4K", "SD"] }
+        "qualityLabel": { "type": "string", "enum": ["FHD", "HD", "4K", "SD"] },
+        "bunnyVideoId": { "type": "string", "maxLength": 200 },
+        "bunnyLibraryId": { "type": "string", "maxLength": 80 },
+        "bunnyVideoStatus": { "type": "string", "maxLength": 80 },
+        "isDeleted": { "type": "boolean" },
+        "status": { "type": "string", "maxLength": 60 }
       },
       "required": ["title", "contentType", "isPublished"]
     },
@@ -43,7 +48,10 @@
         "thumbnailUrl": { "type": "string", "maxLength": 2000 },
         "streamUrl": { "type": "string", "maxLength": 2000 },
         "downloadUrl": { "type": "string", "maxLength": 2000 },
-        "isPublished": { "type": "boolean" }
+        "isPublished": { "type": "boolean" },
+        "bunnyVideoId": { "type": "string", "maxLength": 200 },
+        "bunnyLibraryId": { "type": "string", "maxLength": 80 },
+        "isDeleted": { "type": "boolean" }
       },
       "required": ["seasonNumber", "episodeNumber", "title"]
     },
@@ -55,9 +63,13 @@
         "partNumber": { "type": "number" },
         "title": { "type": "string", "maxLength": 240 },
         "duration": { "type": "string", "maxLength": 60 },
+        "thumbnailUrl": { "type": "string", "maxLength": 2000 },
         "streamUrl": { "type": "string", "maxLength": 2000 },
         "downloadUrl": { "type": "string", "maxLength": 2000 },
-        "isPublished": { "type": "boolean" }
+        "isPublished": { "type": "boolean" },
+        "bunnyVideoId": { "type": "string", "maxLength": 200 },
+        "bunnyLibraryId": { "type": "string", "maxLength": 80 },
+        "isDeleted": { "type": "boolean" }
       },
       "required": ["partNumber", "title"]
     },
@@ -134,7 +146,11 @@
         "durationDays": { "type": "number" },
         "status": { "type": "string", "maxLength": 40 },
         "paymentVerified": { "type": "boolean" },
-        "paymentReference": { "type": "string", "maxLength": 160 }
+        "paymentReference": { "type": "string", "maxLength": 160 },
+        "paymentMethod": { "type": "string", "maxLength": 80 },
+        "phoneNumber": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "number" },
+        "expiresAt": { "type": "number" }
       },
       "required": ["userId", "planId", "planName", "priceUgx", "durationDays", "status"]
     },
@@ -186,7 +202,14 @@
         "showRomanceSection": { "type": "boolean" },
         "showRecentSection": { "type": "boolean" },
         "showRecommendedSection": { "type": "boolean" },
-        "supportEmail": { "type": "string", "maxLength": 240 }
+        "supportEmail": { "type": "string", "maxLength": 240 },
+        "logoUrl": { "type": "string", "maxLength": 2000 },
+        "lipaNamba": { "type": "string", "maxLength": 80 },
+        "paymentNetwork": { "type": "string", "maxLength": 160 },
+        "paymentAccountName": { "type": "string", "maxLength": 120 },
+        "paymentInstructions": { "type": "string", "maxLength": 1000 },
+        "whatsappNumber": { "type": "string", "maxLength": 40 },
+        "subscriptionPlans": { "type": "array" }
       },
       "required": ["appName"]
     },

@@ -1,12 +1,14 @@
 import React from 'react';
 import { Bell, Film, X } from 'lucide-react';
 import { NotificationItem } from '../types/cinema';
-import { formatRelativeTime, resolveMediaImageUrl } from '../lib/mediaUtils';
+import { formatRelativeTime } from '../lib/mediaUtils';
+import { ResolvedImage } from './ResolvedImage';
 
 interface NotificationsModalProps {
   isOpen: boolean;
   onClose: () => void;
   notifications: NotificationItem[];
+  availableMovieIds: Set<string>;
   readIds: string[];
   onMarkAllRead: () => void;
   onSelectMovieId: (movieId: string) => void;
@@ -16,6 +18,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   isOpen,
   onClose,
   notifications,
+  availableMovieIds,
   readIds,
   onMarkAllRead,
   onSelectMovieId,
@@ -74,32 +77,34 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
           ) : (
             notifications.map((item) => {
               const isRead = readIds.includes(item.id);
-              const poster = resolveMediaImageUrl(item.posterUrl);
+              const hasLiveMovie = Boolean(
+                item.movieId && availableMovieIds.has(item.movieId)
+              );
+              const isMissingMovie = Boolean(
+                item.movieId && !availableMovieIds.has(item.movieId)
+              );
               return (
                 <button
                   key={item.id}
                   type="button"
+                  disabled={!hasLiveMovie}
                   onClick={() => {
-                    if (item.movieId) {
+                    if (hasLiveMovie) {
                       onSelectMovieId(item.movieId);
                       onClose();
                     }
                   }}
-                  className={`w-full flex items-start gap-3.5 px-5 py-4 text-left transition-colors hover:bg-white/[0.04] ${
-                    !isRead ? 'bg-[#E5B84B]/[0.04]' : ''
-                  }`}
+                  className={`w-full flex items-start gap-3.5 px-5 py-4 text-left transition-colors ${
+                    hasLiveMovie ? 'hover:bg-white/[0.04]' : 'cursor-default'
+                  } ${!isRead ? 'bg-[#E5B84B]/[0.04]' : ''}`}
                 >
                   <div className="h-14 w-10 shrink-0 overflow-hidden rounded-lg bg-white/5 border border-white/10 flex items-center justify-center">
-                    {poster ? (
-                      <img
-                        src={poster}
-                        alt={item.movieTitle || item.title}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <Film className="w-4 h-4 text-[#E5B84B]/70" />
-                    )}
+                    <ResolvedImage
+                      src={item.posterUrl}
+                      alt={item.movieTitle || item.title}
+                      className="h-full w-full object-cover"
+                      fallback={<Film className="w-4 h-4 text-[#E5B84B]/70" />}
+                    />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
@@ -113,9 +118,14 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                     <p className="mt-1 text-xs text-white/65 leading-relaxed">
                       {item.message}
                     </p>
-                    {item.movieTitle && (
+                    {item.movieTitle && hasLiveMovie && (
                       <p className="mt-1.5 text-xs font-medium text-[#E5B84B]">
                         Open {item.movieTitle} &rarr;
+                      </p>
+                    )}
+                    {isMissingMovie && (
+                      <p className="mt-1.5 text-[11px] font-medium text-white/40">
+                        Title no longer in catalog
                       </p>
                     )}
                   </div>

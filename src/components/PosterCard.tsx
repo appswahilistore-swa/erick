@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Film, Lock, Play, Star } from 'lucide-react';
 import { Movie } from '../types/cinema';
 import {
   getDjBadgeColor,
   normalizeQualityLabel,
-  resolveMediaImageUrl,
 } from '../lib/mediaUtils';
+import { ResolvedImage } from './ResolvedImage';
 
 interface PosterCardProps {
   movie: Movie;
@@ -20,8 +20,6 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   compact = false,
   progressPercent,
 }) => {
-  const [imgFailed, setImgFailed] = useState(false);
-  const posterSrc = resolveMediaImageUrl(movie.posterUrl);
   const djLabel = movie.djName?.trim() || 'DJ World';
   const djColor = getDjBadgeColor(djLabel);
   const quality = normalizeQualityLabel(movie.qualityLabel);
@@ -35,23 +33,20 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       }`}
     >
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-[#13141A] border border-white/[0.08] shadow-md">
-        {posterSrc && !imgFailed ? (
-          <img
-            src={posterSrc}
-            alt={movie.title}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-          />
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#1B1D26] via-[#13141A] to-[#0A0A0E] p-4 text-center">
-            <Film className="w-8 h-8 text-[#E5B84B]/70 mb-2" />
-            <span className="text-xs font-medium text-white/60 line-clamp-2">
-              {movie.title}
-            </span>
-          </div>
-        )}
+        <ResolvedImage
+          src={movie.posterUrl}
+          alt={movie.title}
+          loading="lazy"
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+          fallback={
+            <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#1B1D26] via-[#13141A] to-[#0A0A0E] p-4 text-center">
+              <Film className="w-8 h-8 text-[#E5B84B]/70 mb-2" />
+              <span className="text-xs font-medium text-white/60 line-clamp-2">
+                {movie.title}
+              </span>
+            </div>
+          }
+        />
 
         {/* Top gradient scrim for badge contrast */}
         <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/75 via-black/30 to-transparent" />

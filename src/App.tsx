@@ -22,12 +22,16 @@ import {
 } from './types/cinema';
 import {
   auth,
+  completeGoogleRedirectSignIn,
   isAdminEmail,
+  isOfflineError,
+  isPermissionDeniedError,
   signInWithGoogle,
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase';
 import {
+  cleanupUserStaleRecords,
   DEFAULT_APP_SETTINGS,
   deleteDownloadRecord,
   ensureUserDocument,
@@ -43,9 +47,11 @@ import {
   subscribeUserSubscriptions,
   subscribeViewingHistory,
   toggleFavorite,
+  updateUserPhone,
 } from './lib/cinemaService';
 import {
-  resolveDirectDownloadUrl,
+  hasActiveCinemaPass,
+  resolveAsyncMediaUrl,
   triggerDeviceDownload,
 } from './lib/mediaUtils';
 import { HomeView } from './components/HomeView';
@@ -74,6 +80,10 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [catalogError, setCatalogError] = useState<
+    'permission-denied' | 'offline' | 'error' | null
+  >(null);
+  const [catalogRefreshTick, setCatalogRefreshTick] = useState(0);
 
   // User-scoped State
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -89,7 +99,11 @@ export default function App() {
   >('all');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [djFilter, setDjFilter] = useState('All');
-  const [sortBy, setSortBy] = useState<'newest' | 'rating' | 'az'>('newest');
+  const [qualityFilter, setQualityFilter] = useState('All');
+  const [sortBy, setSortBy] = useState<'newest' | 'rating' | 'az' | 'downloads'>(
+    'newest'
+  );
+  const [focusSearchTrigger, setFocusSearchTrigger] = useState(false);
 
   // Overlays & Modals
   const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null);
@@ -117,6 +131,7 @@ export default function App() {
 
   useEffect(() => {
     testFirestoreConnection();
+    completeGoogleRedirectSignIn();
     const unsub = onAuthStateChanged(auth, async (user) => {
       setUserDocReady(false);
       setAuthUser(user);
@@ -125,6 +140,7 @@ export default function App() {
         await ensureUserDocument(user);
         setUserDocReady(true);
       } else {
+        setMovies([]);
         setUserProfile(null);
         setFavorites([]);
         setViewingHistory([]);
@@ -144,28 +160,46 @@ export default function App() {
     userDocReady && authUser?.emailVerified && isAdminEmail(authUser.email)
   );
 
-  // Public Movies Catalog Listener
+  // Movies Catalog Listener (re-subscribes whenever authUser changes or user retries)
   useEffect(() => {
     if (!authReady) return;
+    if (authUser && !userDocReady) return;
     setLoadingCatalog(true);
+    setCatalogError(null);
     const unsubMovies = subscribeMovies(
       isVerifiedAdmin,
+      Boolean(authUser),
       (list) => {
         setMovies(list);
+        setCatalogError(null);
         setLoadingCatalog(false);
       },
-      () => setLoadingCatalog(false)
+      (err) => {
+        if (isPermissionDeniedError(err)) {
+          setCatalogError('permission-denied');
+        } else if (isOfflineError(err)) {
+          setCatalogError('offline');
+        } else {
+          setCatalogError('error');
+        }
+        setLoadingCatalog(false);
+      }
     );
     return () => unsubMovies();
-  }, [authReady, isVerifiedAdmin]);
+  }, [authReady, authUser?.uid, userDocReady, isVerifiedAdmin, catalogRefreshTick]);
 
-  // Authenticated Settings, Categories & Notifications Listeners
+  // Settings, Categories & Notifications Listeners (available on boot & refreshed on auth)
   useEffect(() => {
-    if (!authUser || !userDocReady) return;
-    const unsubCategories = subscribeCategories(isVerifiedAdmin, setCategories);
+    if (!authReady) return;
+    if (authUser && !userDocReady) return;
+    const unsubCategories = subscribeCategories(
+      isVerifiedAdmin,
+      Boolean(authUser),
+      setCategories
+    );
     const unsubSettings = subscribeAppSettings(setSettings);
     const unsubNotifications = subscribeNotifications(
-      authUser.uid,
+      authUser?.uid || null,
       isVerifiedAdmin,
       setNotifications
     );
@@ -175,7 +209,7 @@ export default function App() {
       unsubSettings();
       unsubNotifications();
     };
-  }, [authUser, userDocReady, isVerifiedAdmin]);
+  }, [authReady, authUser?.uid, userDocReady, isVerifiedAdmin, catalogRefreshTick]);
 
   // User-scoped Listeners
   useEffect(() => {
@@ -194,7 +228,7 @@ export default function App() {
       unsubDl();
       unsubSubs();
     };
-  }, [authUser, userDocReady]);
+  }, [authUser?.uid, userDocReady]);
 
   // Deep link (?movie={id}) support
   useEffect(() => {
@@ -207,9 +241,51 @@ export default function App() {
     }
   }, [movies]);
 
+  const publishedMovies = useMemo(
+    () => movies.filter((m) => m.isPublished),
+    [movies]
+  );
+
+  const availableMovieIdSet = useMemo(
+    () => new Set(publishedMovies.map((m) => m.id)),
+    [publishedMovies]
+  );
+
+  // Clear or refresh selectedMovie & playbackSession if deleted/unpublished remotely
+  useEffect(() => {
+    if (selectedMovie) {
+      const fresh = publishedMovies.find((m) => m.id === selectedMovie.id);
+      if (!fresh) {
+        setSelectedMovie(null);
+        showToast('This title was removed from the catalog.');
+      } else if (fresh !== selectedMovie) {
+        setSelectedMovie(fresh);
+      }
+    }
+    if (playbackSession) {
+      const freshPlaying = publishedMovies.find(
+        (m) => m.id === playbackSession.movie.id
+      );
+      if (!freshPlaying) {
+        setPlaybackSession(null);
+        showToast('Playback stopped because this title was removed.');
+      }
+    }
+  }, [publishedMovies, selectedMovie, playbackSession]);
+
+  // Never surface notifications pointing to deleted/unpublished movies
+  const visibleNotifications = useMemo(() => {
+    if (loadingCatalog && movies.length === 0) {
+      return notifications.filter((n) => !n.movieId);
+    }
+    return notifications.filter(
+      (n) => !n.movieId || availableMovieIdSet.has(n.movieId)
+    );
+  }, [notifications, availableMovieIdSet, loadingCatalog, movies.length]);
+
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !readNotifIds.includes(n.id)).length,
-    [notifications, readNotifIds]
+    () => visibleNotifications.filter((n) => !readNotifIds.includes(n.id)).length,
+    [visibleNotifications, readNotifIds]
   );
 
   const favoriteIdSet = useMemo(
@@ -218,7 +294,9 @@ export default function App() {
   );
 
   const handleMarkAllNotificationsRead = () => {
-    const allIds = notifications.map((n) => n.id);
+    const allIds = Array.from(
+      new Set([...readNotifIds, ...visibleNotifications.map((n) => n.id)])
+    );
     setReadNotifIds(allIds);
     try {
       localStorage.setItem(READ_NOTIFS_KEY, JSON.stringify(allIds));
@@ -229,12 +307,27 @@ export default function App() {
 
   const handleGoogleSignIn = async () => {
     try {
-      await signInWithGoogle();
-      showToast('Signed in successfully');
+      const cred = await signInWithGoogle();
+      if (cred) {
+        showToast('Signed in successfully');
+      }
     } catch (err) {
+      const code = (err as { code?: string })?.code;
       console.error('Sign in failed:', err);
-      showToast('Google Sign-In was cancelled or blocked by popup settings.');
+      if (code === 'auth/unauthorized-domain') {
+        showToast(
+          `Add "${window.location.hostname}" to Firebase Auth Authorized Domains.`
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        showToast('Google Sign-In window was closed.');
+      } else {
+        showToast('Google Sign-In was cancelled or blocked by popup settings.');
+      }
     }
+  };
+
+  const handleRetrySync = () => {
+    setCatalogRefreshTick((n) => n + 1);
   };
 
   const handleSignOut = async () => {
@@ -260,10 +353,7 @@ export default function App() {
       return;
     }
 
-    const hasActivePass =
-      userProfile?.subscriptionStatus?.toLowerCase() === 'active' &&
-      (!userProfile.subscriptionExpiresAt ||
-        userProfile.subscriptionExpiresAt > Date.now());
+    const hasActivePass = hasActiveCinemaPass(userProfile, subscriptions);
 
     if (movie.requiresSubscription && !hasActivePass) {
       setSelectedMovie(movie);
@@ -295,19 +385,18 @@ export default function App() {
   const handleSeeAllBrowse = (opts?: {
     type?: 'all' | 'movie' | 'series';
     category?: string;
-    sort?: 'newest' | 'rating' | 'az';
+    dj?: string;
+    sort?: 'newest' | 'rating' | 'az' | 'downloads';
   }) => {
     setContentTypeFilter(opts?.type || 'all');
     setCategoryFilter(opts?.category || 'All');
+    setDjFilter(opts?.dj || 'All');
+    setQualityFilter('All');
     setSortBy(opts?.sort || 'newest');
+    setFocusSearchTrigger(false);
     setActiveTab('browse');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-
-  const publishedMovies = useMemo(
-    () => movies.filter((m) => m.isPublished),
-    [movies]
-  );
 
   const activeCategories = useMemo(() => {
     const active = categories.filter((c) => c.isActive);
@@ -378,8 +467,11 @@ export default function App() {
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setActiveTab('browse')}
-              className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-white/80 hover:bg-white/10"
+              onClick={() => {
+                setFocusSearchTrigger(true);
+                setActiveTab('browse');
+              }}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-white/80 hover:bg-white/10"
               aria-label="Search movies and series"
             >
               <Search className="w-5 h-5" />
@@ -458,16 +550,20 @@ export default function App() {
             favorites={favorites}
             viewingHistory={viewingHistory}
             isSignedIn={Boolean(authUser)}
+            catalogError={catalogError}
             onSelectMovie={setSelectedMovie}
             onQuickPlay={handleQuickPlay}
             onToggleFavorite={handleToggleFavorite}
             onRequireAuth={handleGoogleSignIn}
+            onRetrySync={handleRetrySync}
             onSeeAllBrowse={handleSeeAllBrowse}
           />
         ) : activeTab === 'browse' ? (
           <BrowseView
             movies={publishedMovies}
             categories={activeCategories}
+            isSignedIn={Boolean(authUser)}
+            catalogError={catalogError}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             contentTypeFilter={contentTypeFilter}
@@ -476,9 +572,14 @@ export default function App() {
             onCategoryChange={setCategoryFilter}
             djFilter={djFilter}
             onDjChange={setDjFilter}
+            qualityFilter={qualityFilter}
+            onQualityChange={setQualityFilter}
             sortBy={sortBy}
             onSortChange={setSortBy}
             onSelectMovie={setSelectedMovie}
+            onRequireAuth={handleGoogleSignIn}
+            onRetrySync={handleRetrySync}
+            autoFocusSearch={focusSearchTrigger}
           />
         ) : activeTab === 'downloads' ? (
           <DownloadsView
@@ -491,25 +592,45 @@ export default function App() {
               await deleteDownloadRecord(id);
               showToast('Download entry removed');
             }}
+            onClearStaleDownloads={async (staleIds) => {
+              if (!authUser || staleIds.length === 0) return;
+              await cleanupUserStaleRecords(authUser.uid, [], [], staleIds);
+              showToast(`Cleared ${staleIds.length} removed download entries`);
+            }}
           />
         ) : (
           <ProfileView
             authUser={authUser}
             userProfile={userProfile}
+            settings={settings}
             favorites={favorites}
             viewingHistory={viewingHistory}
             subscriptions={subscriptions}
+            downloadsCount={
+              downloads.filter((d) => availableMovieIdSet.has(d.movieId)).length
+            }
             movies={publishedMovies}
             onSignIn={handleGoogleSignIn}
             onSignOut={handleSignOut}
             onSelectMovie={setSelectedMovie}
             onRemoveFavorite={handleToggleFavorite}
+            onClearStaleAccountItems={async (favIds, histIds) => {
+              if (!authUser) return;
+              await cleanupUserStaleRecords(authUser.uid, favIds, histIds, []);
+              showToast('Cleaned up removed titles from your account');
+            }}
+            onUpdatePhone={async (phone) => {
+              if (!authUser) return;
+              await updateUserPhone(authUser.uid, phone);
+            }}
             onSubmitSubscription={async (
               planId,
               planName,
               priceTzs,
               durationDays,
-              paymentRef
+              paymentRef,
+              paymentMethod,
+              phoneNumber
             ) => {
               if (!authUser) return;
               await submitSubscriptionRequest(
@@ -518,7 +639,9 @@ export default function App() {
                 planName,
                 priceTzs,
                 durationDays,
-                paymentRef
+                paymentRef,
+                paymentMethod,
+                phoneNumber
               );
             }}
             onOpenAdmin={() => {
@@ -566,13 +689,16 @@ export default function App() {
       {/* Movie / Series Detail Modal */}
       <MovieDetailModal
         movie={selectedMovie}
+        allMovies={publishedMovies}
         userProfile={userProfile}
+        subscriptions={subscriptions}
         isSignedIn={Boolean(authUser)}
         isFavorite={
           selectedMovie ? favoriteIdSet.has(selectedMovie.id) : false
         }
         viewingHistory={viewingHistory}
         onClose={() => setSelectedMovie(null)}
+        onSelectMovie={(m) => setSelectedMovie(m)}
         onToggleFavorite={handleToggleFavorite}
         onPlay={(session) => setPlaybackSession(session)}
         onRecordDownload={handleRecordDownload}
@@ -591,7 +717,7 @@ export default function App() {
         onSelectSession={(nextSession) => setPlaybackSession(nextSession)}
         onDownloadItem={async (itemId, itemLabel, dlUrl, streamUrl) => {
           if (!playbackSession) return;
-          const finalUrl = resolveDirectDownloadUrl(dlUrl, streamUrl);
+          const finalUrl = await resolveAsyncMediaUrl(dlUrl, 'download', streamUrl);
           if (finalUrl) {
             triggerDeviceDownload(
               finalUrl,
@@ -612,11 +738,12 @@ export default function App() {
       <NotificationsModal
         isOpen={showNotifications}
         onClose={() => setShowNotifications(false)}
-        notifications={notifications}
+        notifications={visibleNotifications}
+        availableMovieIds={availableMovieIdSet}
         readIds={readNotifIds}
         onMarkAllRead={handleMarkAllNotificationsRead}
         onSelectMovieId={(movieId) => {
-          const found = movies.find((m) => m.id === movieId);
+          const found = publishedMovies.find((m) => m.id === movieId);
           if (found) setSelectedMovie(found);
         }}
       />

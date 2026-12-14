@@ -7,6 +7,7 @@ import {
   getDoc,
   getDocs,
   increment,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -28,12 +29,24 @@ import {
   UserProfile,
   ViewingHistoryItem,
 } from '../types/cinema';
-import { db, handleFirestoreError, isAdminEmail, OperationType } from './firebase';
-import { normalizeQualityLabel } from './mediaUtils';
+import {
+  db,
+  formatFirestoreErrorInfo,
+  handleFirestoreError,
+  isAdminEmail,
+  isPermissionDeniedError,
+  OperationType,
+} from './firebase';
+import {
+  normalizeQualityLabel,
+  normalizeTimestampMs,
+  parseSubscriptionPlans,
+} from './mediaUtils';
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   appName: 'WORLD MOVIE',
   logoText: 'WORLD MOVIE',
+  logoUrl: '',
   featuredMovieId: '',
   featuredBadge: 'Featured Premiere',
   announcementBanner: '',
@@ -43,26 +56,82 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   showRecentSection: true,
   showRecommendedSection: true,
   supportEmail: '',
+  lipaNamba: '',
+  paymentNetwork: 'M-Pesa / Mixx by Yas / Airtel Money / HaloPesa',
+  paymentAccountName: 'WORLD MOVIE',
+  paymentInstructions: '',
+  whatsappNumber: '',
+  subscriptionPlans: undefined,
 };
 
+function parseStringList(raw: unknown, fallbackSingle?: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (typeof fallbackSingle === 'string' && fallbackSingle.trim()) {
+    return fallbackSingle
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 function mapMovieDoc(id: string, data: Record<string, unknown>): Movie {
-  const rawType = String(data.contentType || 'movie').toLowerCase();
+  const rawType = String(data.contentType || data.type || 'movie').toLowerCase();
+  const categories = parseStringList(
+    data.categories,
+    data.genre || data.category
+  );
+  const cast = parseStringList(data.cast, data.actors);
+  const rawStatus = String(data.status || '').trim().toLowerCase();
+  const isDeleted =
+    data.isDeleted === true ||
+    data.deleted === true ||
+    data.isArchived === true ||
+    data.archived === true ||
+    Boolean(data.deletedAt) ||
+    ['deleted', 'removed', 'archived', 'trash'].includes(rawStatus);
+  const isPublished =
+    !isDeleted &&
+    data.isPublished !== false &&
+    String(data.isPublished ?? 'true').toLowerCase() !== 'false' &&
+    rawStatus !== 'draft' &&
+    rawStatus !== 'unpublished';
+
   return {
     id,
-    title: String(data.title || 'Untitled'),
-    description: String(data.description || ''),
-    posterUrl: String(data.posterUrl || ''),
-    backdropUrl: String(data.backdropUrl || ''),
-    streamUrl: String(data.streamUrl || ''),
+    title: String(data.title || data.name || 'Untitled'),
+    description: String(data.description || data.synopsis || ''),
+    posterUrl: String(
+      data.posterUrl ||
+        data.poster ||
+        data.imageUrl ||
+        data.thumbnailUrl ||
+        data.coverImageOriginalUrl ||
+        ''
+    ),
+    backdropUrl: String(
+      data.backdropUrl ||
+        data.bannerUrl ||
+        data.coverUrl ||
+        data.coverImageOriginalUrl ||
+        ''
+    ),
+    streamUrl: String(data.streamUrl || data.videoUrl || data.url || ''),
     downloadUrl: String(data.downloadUrl || ''),
-    releaseYear: Number(data.releaseYear) || new Date().getFullYear(),
-    categories: Array.isArray(data.categories)
-      ? data.categories.map((c) => String(c))
-      : [],
+    releaseYear: Number(data.releaseYear || data.year) || new Date().getFullYear(),
+    categories,
     duration: String(data.duration || ''),
     rating: Number(data.rating) || 0,
-    cast: Array.isArray(data.cast) ? data.cast.map((c) => String(c)) : [],
-    isPublished: data.isPublished !== false,
+    cast,
+    isPublished,
     isFeatured: Boolean(data.isFeatured),
     isPopular: Boolean(data.isPopular),
     isRecommended: Boolean(data.isRecommended),
@@ -71,52 +140,109 @@ function mapMovieDoc(id: string, data: Record<string, unknown>): Movie {
     contentType: rawType === 'series' ? 'series' : 'movie',
     partCount: Number(data.partCount) || 0,
     seasonCount: Number(data.seasonCount) || 1,
-    djName: String(data.djName || 'DJ World').trim() || 'DJ World',
-    qualityLabel: normalizeQualityLabel(String(data.qualityLabel || 'HD')),
+    djName:
+      String(data.djName || data.vjName || 'DJ World').trim() || 'DJ World',
+    qualityLabel: normalizeQualityLabel(
+      String(data.qualityLabel || data.quality || 'HD')
+    ),
+    bunnyVideoId: data.bunnyVideoId ? String(data.bunnyVideoId) : undefined,
+    bunnyLibraryId:
+      data.bunnyLibraryId != null && String(data.bunnyLibraryId).trim()
+        ? String(data.bunnyLibraryId)
+        : undefined,
+    bunnyVideoStatus: data.bunnyVideoStatus ? String(data.bunnyVideoStatus) : undefined,
+    isDeleted,
   };
 }
 
 export function subscribeMovies(
   isAdmin: boolean,
+  isSignedIn: boolean,
   onData: (movies: Movie[]) => void,
   onError?: (err: Error) => void
 ) {
   let fallbackUnsub: (() => void) | null = null;
+  let active = true;
+
+  const sortMovies = (list: Movie[]) => {
+    list.sort(
+      (a, b) => b.releaseYear - a.releaseYear || a.title.localeCompare(b.title)
+    );
+    return list;
+  };
+
   const primaryQuery = isAdmin
     ? query(collection(db, 'movies'))
     : query(collection(db, 'movies'), where('isPublished', '==', true));
 
+  const tryUnfilteredFallbackIfEmpty = async () => {
+    if (!isSignedIn || isAdmin || !active) return false;
+    try {
+      const snap = await getDocs(query(collection(db, 'movies'), limit(120)));
+      if (!active) return false;
+      const mapped = snap.docs
+        .map((d) => mapMovieDoc(d.id, d.data()))
+        .filter((m) => m.isPublished);
+      if (mapped.length > 0) {
+        onData(sortMovies(mapped));
+        return true;
+      }
+    } catch {
+      // Rules strictly enforce where('isPublished', '==', true)
+    }
+    return false;
+  };
+
   const unsub = onSnapshot(
     primaryQuery,
-    (snapshot) => {
-      const list = snapshot.docs.map((d) => mapMovieDoc(d.id, d.data()));
-      list.sort(
-        (a, b) => b.releaseYear - a.releaseYear || a.title.localeCompare(b.title)
+    async (snapshot) => {
+      const list = sortMovies(
+        snapshot.docs.map((d) => mapMovieDoc(d.id, d.data()))
       );
-      onData(list);
+      if (list.length === 0 && isSignedIn && !isAdmin) {
+        const foundFallback = await tryUnfilteredFallbackIfEmpty();
+        if (foundFallback) return;
+      }
+      if (active) onData(list);
     },
     (error) => {
-      if (isAdmin && (error as { code?: string }).code === 'permission-denied') {
+      if (isAdmin && isPermissionDeniedError(error)) {
         fallbackUnsub = onSnapshot(
           query(collection(db, 'movies'), where('isPublished', '==', true)),
           (snap) => {
-            const list = snap.docs.map((d) => mapMovieDoc(d.id, d.data()));
-            list.sort(
-              (a, b) =>
-                b.releaseYear - a.releaseYear || a.title.localeCompare(b.title)
+            if (!active) return;
+            onData(
+              sortMovies(snap.docs.map((d) => mapMovieDoc(d.id, d.data())))
             );
-            onData(list);
           },
-          () => onError?.(error)
+          (fallbackErr) => {
+            console.error(
+              'Firestore Error: ',
+              JSON.stringify(
+                formatFirestoreErrorInfo(
+                  fallbackErr,
+                  OperationType.LIST,
+                  'movies'
+                )
+              )
+            );
+            onError?.(fallbackErr);
+          }
         );
         return;
       }
-      if (onError) onError(error);
-      else console.warn('subscribeMovies:', error.message);
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.LIST, 'movies')
+        )
+      );
+      onError?.(error);
     }
   );
 
   return () => {
+    active = false;
     unsub();
     if (fallbackUnsub) fallbackUnsub();
   };
@@ -124,44 +250,78 @@ export function subscribeMovies(
 
 export function subscribeCategories(
   includeInactive: boolean,
+  isSignedIn: boolean,
   onData: (categories: Category[]) => void
 ) {
   let fallbackUnsub: (() => void) | null = null;
+  let active = true;
+
   const mapSnap = (docs: { id: string; data: () => Record<string, unknown> }[]) => {
     const list = docs.map((d) => {
       const data = d.data();
       return {
         id: d.id,
-        name: String(data.name || ''),
+        name: String(data.name || data.title || ''),
         displayOrder: Number(data.displayOrder) || 0,
         isActive: data.isActive !== false,
       };
     });
-    list.sort((a, b) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
+    list.sort(
+      (a, b) => a.displayOrder - b.displayOrder || a.name.localeCompare(b.name)
+    );
     return list;
   };
 
   const q = includeInactive
-    ? query(collection(db, 'categories'), orderBy('displayOrder', 'asc'))
+    ? query(collection(db, 'categories'))
     : query(collection(db, 'categories'), where('isActive', '==', true));
 
   const unsub = onSnapshot(
     q,
-    (snapshot) => onData(mapSnap(snapshot.docs)),
+    async (snapshot) => {
+      const list = mapSnap(snapshot.docs);
+      if (list.length === 0 && isSignedIn && !includeInactive) {
+        try {
+          const fallbackSnap = await getDocs(
+            query(collection(db, 'categories'), limit(50))
+          );
+          if (active && fallbackSnap.docs.length > 0) {
+            onData(mapSnap(fallbackSnap.docs).filter((c) => c.isActive));
+            return;
+          }
+        } catch {
+          // Rules enforce active filter
+        }
+      }
+      if (active) onData(list);
+    },
     (error) => {
-      if (includeInactive && (error as { code?: string }).code === 'permission-denied') {
+      if (includeInactive && isPermissionDeniedError(error)) {
         fallbackUnsub = onSnapshot(
           query(collection(db, 'categories'), where('isActive', '==', true)),
-          (snap) => onData(mapSnap(snap.docs)),
-          () => onData([])
+          (snap) => {
+            if (active) onData(mapSnap(snap.docs));
+          },
+          () => {
+            if (active) onData([]);
+          }
         );
         return;
       }
-      onData([]);
+      if (isSignedIn || !isPermissionDeniedError(error)) {
+        console.warn(
+          'subscribeCategories:',
+          JSON.stringify(
+            formatFirestoreErrorInfo(error, OperationType.LIST, 'categories')
+          )
+        );
+      }
+      if (active) onData([]);
     }
   );
 
   return () => {
+    active = false;
     unsub();
     if (fallbackUnsub) fallbackUnsub();
   };
@@ -181,8 +341,9 @@ export function subscribeAppSettings(
       onData({
         appName: String(d.appName || 'WORLD MOVIE'),
         logoText: String(d.logoText || d.appName || 'WORLD MOVIE'),
+        logoUrl: String(d.logoUrl || ''),
         featuredMovieId: String(d.featuredMovieId || ''),
-        featuredBadge: String(d.featuredBadge || 'Featured'),
+        featuredBadge: String(d.featuredBadge || 'Featured Premiere'),
         announcementBanner: String(d.announcementBanner || ''),
         showSeriesSection: d.showSeriesSection !== false,
         showPopularSection: d.showPopularSection !== false,
@@ -190,9 +351,31 @@ export function subscribeAppSettings(
         showRecentSection: d.showRecentSection !== false,
         showRecommendedSection: d.showRecommendedSection !== false,
         supportEmail: String(d.supportEmail || ''),
+        lipaNamba: String(d.lipaNamba || d.paymentCode || ''),
+        paymentNetwork: String(
+          d.paymentNetwork || DEFAULT_APP_SETTINGS.paymentNetwork || ''
+        ),
+        paymentAccountName: String(
+          d.paymentAccountName || d.appName || 'WORLD MOVIE'
+        ),
+        paymentInstructions: String(d.paymentInstructions || ''),
+        whatsappNumber: String(d.whatsappNumber || ''),
+        subscriptionPlans: parseSubscriptionPlans(d.subscriptionPlans),
       });
     },
-    () => {
+    (error) => {
+      if (!isPermissionDeniedError(error)) {
+        console.warn(
+          'subscribeAppSettings:',
+          JSON.stringify(
+            formatFirestoreErrorInfo(
+              error,
+              OperationType.GET,
+              'app_settings/main'
+            )
+          )
+        );
+      }
       onData(DEFAULT_APP_SETTINGS);
     }
   );
@@ -204,8 +387,11 @@ export function subscribeNotifications(
   onData: (items: NotificationItem[]) => void
 ) {
   let fallbackUnsub: (() => void) | null = null;
+  let active = true;
 
-  const mapNotifs = (docs: { id: string; data: () => Record<string, unknown> }[]) => {
+  const mapNotifs = (
+    docs: { id: string; data: () => Record<string, unknown> }[]
+  ) => {
     const list: NotificationItem[] = [];
     docs.forEach((d) => {
       const data = d.data();
@@ -222,11 +408,7 @@ export function subscribeNotifications(
           movieId: String(data.movieId || ''),
           movieTitle: String(data.movieTitle || ''),
           posterUrl: String(data.posterUrl || ''),
-          createdAt:
-            typeof data.createdAt === 'number'
-              ? data.createdAt
-              : (data.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
-                Date.now(),
+          createdAt: normalizeTimestampMs(data.createdAt) || Date.now(),
         });
       }
     });
@@ -237,35 +419,75 @@ export function subscribeNotifications(
   const targets = uid ? ['', 'all', uid] : ['', 'all'];
   const filteredQuery = query(
     collection(db, 'notifications'),
-    where('targetUserId', 'in', targets)
+    where('targetUserId', 'in', targets),
+    orderBy('createdAt', 'desc'),
+    limit(120)
+  );
+  const unorderedFilteredQuery = query(
+    collection(db, 'notifications'),
+    where('targetUserId', 'in', targets),
+    limit(120)
   );
   const primaryQuery = isAdmin
-    ? query(collection(db, 'notifications'))
+    ? query(collection(db, 'notifications'), orderBy('createdAt', 'desc'), limit(150))
     : filteredQuery;
 
   const unsub = onSnapshot(
     primaryQuery,
-    (snapshot) => onData(mapNotifs(snapshot.docs)),
+    async (snapshot) => {
+      const mapped = mapNotifs(snapshot.docs);
+      if (mapped.length === 0 && uid && !isAdmin) {
+        try {
+          const allSnap = await getDocs(
+            query(collection(db, 'notifications'), limit(50))
+          );
+          if (active && allSnap.docs.length > 0) {
+            onData(mapNotifs(allSnap.docs));
+            return;
+          }
+        } catch {
+          // Rules enforce targetUserId query
+        }
+      }
+      if (active) onData(mapped);
+    },
     () => {
       if (isAdmin) {
         fallbackUnsub = onSnapshot(
-          filteredQuery,
-          (snap) => onData(mapNotifs(snap.docs)),
-          () => onData([])
+          unorderedFilteredQuery,
+          (snap) => {
+            if (active) onData(mapNotifs(snap.docs));
+          },
+          () => {
+            if (active) onData([]);
+          }
         );
       } else if (uid) {
         fallbackUnsub = onSnapshot(
-          query(collection(db, 'notifications'), where('targetUserId', '==', uid)),
-          (snap) => onData(mapNotifs(snap.docs)),
-          () => onData([])
+          query(collection(db, 'notifications'), where('targetUserId', '==', uid), limit(80)),
+          (snap) => {
+            if (active) onData(mapNotifs(snap.docs));
+          },
+          () => {
+            if (active) onData([]);
+          }
         );
       } else {
-        onData([]);
+        fallbackUnsub = onSnapshot(
+          unorderedFilteredQuery,
+          (snap) => {
+            if (active) onData(mapNotifs(snap.docs));
+          },
+          () => {
+            if (active) onData([]);
+          }
+        );
       }
     }
   );
 
   return () => {
+    active = false;
     unsub();
     if (fallbackUnsub) fallbackUnsub();
   };
@@ -291,7 +513,8 @@ export async function ensureUserDocument(user: User): Promise<void> {
     } else {
       const data = snap.data();
       const updates: Record<string, unknown> = {};
-      if (!data.displayName && user.displayName) updates.displayName = user.displayName;
+      if (!data.displayName && user.displayName)
+        updates.displayName = user.displayName;
       if (!data.photoUrl && user.photoURL) updates.photoUrl = user.photoURL;
       if (!data.email && user.email) updates.email = user.email;
       if (Object.keys(updates).length > 0) {
@@ -311,13 +534,23 @@ export async function ensureUserDocument(user: User): Promise<void> {
       }
     }
   } catch (error) {
-    console.error('ensureUserDocument error:', error);
+    console.warn(
+      'ensureUserDocument:',
+      JSON.stringify(
+        formatFirestoreErrorInfo(
+          error,
+          OperationType.WRITE,
+          `users/${user.uid}`
+        )
+      )
+    );
   }
 }
 
 export function subscribeUserProfile(
   uid: string,
-  onData: (profile: UserProfile | null) => void
+  onData: (profile: UserProfile | null) => void,
+  onError?: (err: Error) => void
 ) {
   return onSnapshot(
     doc(db, 'users', uid),
@@ -336,11 +569,20 @@ export function subscribeUserProfile(
         subscriptionStatus: String(d.subscriptionStatus || 'free'),
         subscriptionPlanId: String(d.subscriptionPlanId || ''),
         subscriptionPlanName: String(d.subscriptionPlanName || ''),
-        subscriptionExpiresAt: Number(d.subscriptionExpiresAt) || 0,
+        subscriptionExpiresAt: normalizeTimestampMs(d.subscriptionExpiresAt),
         accountStatus: String(d.accountStatus || 'active'),
       });
     },
-    (error) => handleFirestoreError(error, OperationType.GET, `users/${uid}`)
+    (error) => {
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.GET, `users/${uid}`)
+        )
+      );
+      onData(null);
+      onError?.(error);
+    }
   );
 }
 
@@ -350,7 +592,7 @@ export function subscribeViewingHistory(
 ) {
   const path = `users/${uid}/viewing_history`;
   return onSnapshot(
-    query(collection(db, path), orderBy('watchedAt', 'desc')),
+    query(collection(db, path)),
     (snap) => {
       const list = snap.docs.map((d) => {
         const data = d.data();
@@ -363,13 +605,19 @@ export function subscribeViewingHistory(
           posterUrl: String(data.posterUrl || ''),
           positionMs: Number(data.positionMs) || 0,
           durationMs: Number(data.durationMs) || 0,
-          watchedAt: Number(data.watchedAt) || 0,
+          watchedAt: normalizeTimestampMs(data.watchedAt),
         };
       });
+      list.sort((a, b) => b.watchedAt - a.watchedAt);
       onData(list);
     },
     (error) => {
-      console.error('subscribeViewingHistory error:', error);
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.LIST, path)
+        )
+      );
     }
   );
 }
@@ -398,7 +646,12 @@ export function subscribeFavorites(
       onData(list);
     },
     (error) => {
-      console.error('subscribeFavorites error:', error);
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.LIST, 'favorites')
+        )
+      );
     }
   );
 }
@@ -429,7 +682,12 @@ export function subscribeUserDownloads(
       onData(list);
     },
     (error) => {
-      console.error('subscribeUserDownloads error:', error);
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.LIST, 'downloads')
+        )
+      );
     }
   );
 }
@@ -450,17 +708,27 @@ export function subscribeUserSubscriptions(
           userEmail: String(data.userEmail || ''),
           planId: String(data.planId || ''),
           planName: String(data.planName || ''),
-          priceUgx: Number(data.priceUgx) || 0,
+          priceUgx: Number(data.priceUgx ?? data.priceTzs ?? data.amount) || 0,
           durationDays: Number(data.durationDays) || 0,
           status: String(data.status || 'pending'),
           paymentVerified: Boolean(data.paymentVerified),
           paymentReference: String(data.paymentReference || ''),
+          paymentMethod: data.paymentMethod ? String(data.paymentMethod) : undefined,
+          phoneNumber: data.phoneNumber ? String(data.phoneNumber) : undefined,
+          createdAt: normalizeTimestampMs(data.createdAt),
+          expiresAt: normalizeTimestampMs(data.expiresAt),
         };
       });
+      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       onData(list);
     },
     (error) => {
-      console.error('subscribeUserSubscriptions error:', error);
+      console.error(
+        'Firestore Error: ',
+        JSON.stringify(
+          formatFirestoreErrorInfo(error, OperationType.LIST, 'subscriptions')
+        )
+      );
     }
   );
 }
@@ -471,10 +739,21 @@ export async function fetchMovieEpisodes(
 ): Promise<Episode[]> {
   const path = `movies/${movieId}/episodes`;
   try {
-    const snap = await getDocs(collection(db, path));
+    const snap = includeUnpublished
+      ? await getDocs(collection(db, path))
+      : await getDocs(
+          query(collection(db, path), where('isPublished', '==', true))
+        ).catch(() => getDocs(collection(db, path)));
+
     const items = snap.docs
       .map((d) => {
         const data = d.data();
+        const subStatus = String(data.status || '').trim().toLowerCase();
+        const subDeleted =
+          data.isDeleted === true ||
+          data.deleted === true ||
+          Boolean(data.deletedAt) ||
+          ['deleted', 'removed', 'archived', 'trash'].includes(subStatus);
         return {
           id: d.id,
           seasonNumber: Number(data.seasonNumber) || 1,
@@ -485,7 +764,7 @@ export async function fetchMovieEpisodes(
           thumbnailUrl: String(data.thumbnailUrl || ''),
           streamUrl: String(data.streamUrl || ''),
           downloadUrl: String(data.downloadUrl || ''),
-          isPublished: data.isPublished !== false,
+          isPublished: !subDeleted && data.isPublished !== false,
         };
       })
       .filter((ep) => includeUnpublished || ep.isPublished);
@@ -496,7 +775,10 @@ export async function fetchMovieEpisodes(
     );
     return items;
   } catch (error) {
-    console.error('fetchMovieEpisodes error:', error);
+    console.error(
+      'Firestore Error: ',
+      JSON.stringify(formatFirestoreErrorInfo(error, OperationType.LIST, path))
+    );
     return [];
   }
 }
@@ -507,10 +789,21 @@ export async function fetchMovieParts(
 ): Promise<MoviePart[]> {
   const path = `movies/${movieId}/parts`;
   try {
-    const snap = await getDocs(collection(db, path));
+    const snap = includeUnpublished
+      ? await getDocs(collection(db, path))
+      : await getDocs(
+          query(collection(db, path), where('isPublished', '==', true))
+        ).catch(() => getDocs(collection(db, path)));
+
     const items = snap.docs
       .map((d) => {
         const data = d.data();
+        const subStatus = String(data.status || '').trim().toLowerCase();
+        const subDeleted =
+          data.isDeleted === true ||
+          data.deleted === true ||
+          Boolean(data.deletedAt) ||
+          ['deleted', 'removed', 'archived', 'trash'].includes(subStatus);
         return {
           id: d.id,
           partNumber: Number(data.partNumber) || 1,
@@ -518,7 +811,7 @@ export async function fetchMovieParts(
           duration: String(data.duration || ''),
           streamUrl: String(data.streamUrl || ''),
           downloadUrl: String(data.downloadUrl || ''),
-          isPublished: data.isPublished !== false,
+          isPublished: !subDeleted && data.isPublished !== false,
         };
       })
       .filter((p) => includeUnpublished || p.isPublished);
@@ -526,7 +819,10 @@ export async function fetchMovieParts(
     items.sort((a, b) => a.partNumber - b.partNumber);
     return items;
   } catch (error) {
-    console.error('fetchMovieParts error:', error);
+    console.error(
+      'Firestore Error: ',
+      JSON.stringify(formatFirestoreErrorInfo(error, OperationType.LIST, path))
+    );
     return [];
   }
 }
@@ -569,7 +865,10 @@ export async function saveViewingHistory(
   try {
     await setDoc(doc(db, path), payload, { merge: true });
   } catch (error) {
-    console.error('saveViewingHistory error:', error);
+    console.error(
+      'Firestore Error: ',
+      JSON.stringify(formatFirestoreErrorInfo(error, OperationType.WRITE, path))
+    );
   }
 }
 
@@ -611,16 +910,56 @@ export async function deleteDownloadRecord(downloadId: string): Promise<void> {
   }
 }
 
+export async function deleteFavoriteById(favoriteId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'favorites', favoriteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `favorites/${favoriteId}`);
+  }
+}
+
+export async function deleteViewingHistoryItem(
+  uid: string,
+  historyId: string
+): Promise<void> {
+  const path = `users/${uid}/viewing_history/${historyId}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function cleanupUserStaleRecords(
+  uid: string,
+  favoriteIds: string[],
+  historyIds: string[],
+  downloadIds: string[]
+): Promise<void> {
+  const refs = [
+    ...favoriteIds.map((id) => doc(db, 'favorites', id)),
+    ...historyIds.map((id) => doc(db, `users/${uid}/viewing_history`, id)),
+    ...downloadIds.map((id) => doc(db, 'downloads', id)),
+  ];
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = writeBatch(db);
+    refs.slice(i, i + 400).forEach((r) => batch.delete(r));
+    await batch.commit();
+  }
+}
+
 export async function submitSubscriptionRequest(
   user: User,
   planId: string,
   planName: string,
   priceTzs: number,
   durationDays: number,
-  paymentReference: string
+  paymentReference: string,
+  paymentMethod?: string,
+  phoneNumber?: string
 ): Promise<void> {
   try {
-    await addDoc(collection(db, 'subscriptions'), {
+    const payload: Record<string, unknown> = {
       userId: user.uid,
       userEmail: user.email || '',
       planId,
@@ -630,7 +969,11 @@ export async function submitSubscriptionRequest(
       status: 'pending',
       paymentVerified: false,
       paymentReference: paymentReference.trim(),
-    });
+      createdAt: Date.now(),
+    };
+    if (paymentMethod?.trim()) payload.paymentMethod = paymentMethod.trim();
+    if (phoneNumber?.trim()) payload.phoneNumber = phoneNumber.trim();
+    await addDoc(collection(db, 'subscriptions'), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'subscriptions');
   }
@@ -650,12 +993,46 @@ export async function saveMovieAdmin(
   movieId: string | null,
   payload: Omit<Movie, 'id'>
 ): Promise<string> {
+  const cleanPayload: Record<string, unknown> = {
+    title: payload.title,
+    description: payload.description,
+    posterUrl: payload.posterUrl,
+    backdropUrl: payload.backdropUrl,
+    streamUrl: payload.streamUrl,
+    downloadUrl: payload.downloadUrl,
+    releaseYear: payload.releaseYear,
+    categories: payload.categories,
+    duration: payload.duration,
+    rating: payload.rating,
+    cast: payload.cast,
+    isPublished: payload.isPublished,
+    isFeatured: payload.isFeatured,
+    isPopular: payload.isPopular,
+    isRecommended: payload.isRecommended,
+    requiresSubscription: payload.requiresSubscription,
+    downloadCount: payload.downloadCount,
+    contentType: payload.contentType,
+    partCount: payload.partCount,
+    seasonCount: payload.seasonCount,
+    djName: payload.djName,
+    qualityLabel: payload.qualityLabel,
+    updatedAt: Date.now(),
+  };
+  if (payload.bunnyVideoId) cleanPayload.bunnyVideoId = payload.bunnyVideoId;
+  if (payload.bunnyLibraryId !== undefined) cleanPayload.bunnyLibraryId = payload.bunnyLibraryId;
+  if (payload.bunnyVideoStatus) cleanPayload.bunnyVideoStatus = payload.bunnyVideoStatus;
+  if (payload.isPublished) {
+    cleanPayload.isDeleted = false;
+    cleanPayload.deleted = false;
+  }
+  if (!movieId) cleanPayload.createdAt = Date.now();
+
   try {
     if (movieId) {
-      await setDoc(doc(db, 'movies', movieId), payload, { merge: true });
+      await setDoc(doc(db, 'movies', movieId), cleanPayload, { merge: true });
       return movieId;
     }
-    const created = await addDoc(collection(db, 'movies'), payload);
+    const created = await addDoc(collection(db, 'movies'), cleanPayload);
     return created.id;
   } catch (error) {
     handleFirestoreError(
@@ -668,7 +1045,35 @@ export async function saveMovieAdmin(
 
 export async function deleteMovieAdmin(movieId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'movies', movieId));
+    const [epSnap, partSnap, notifSnap, settingsSnap] = await Promise.all([
+      getDocs(collection(db, `movies/${movieId}/episodes`)).catch(() => null),
+      getDocs(collection(db, `movies/${movieId}/parts`)).catch(() => null),
+      getDocs(
+        query(collection(db, 'notifications'), where('movieId', '==', movieId))
+      ).catch(() => null),
+      getDoc(doc(db, 'app_settings', 'main')).catch(() => null),
+    ]);
+
+    const refsToDelete = [
+      ...(epSnap?.docs.map((d) => d.ref) || []),
+      ...(partSnap?.docs.map((d) => d.ref) || []),
+      ...(notifSnap?.docs.map((d) => d.ref) || []),
+      doc(db, 'movies', movieId),
+    ];
+
+    for (let i = 0; i < refsToDelete.length; i += 400) {
+      const batch = writeBatch(db);
+      refsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+      await batch.commit();
+    }
+
+    if (settingsSnap?.exists() && settingsSnap.data()?.featuredMovieId === movieId) {
+      await setDoc(
+        doc(db, 'app_settings', 'main'),
+        { featuredMovieId: '', updatedAt: Date.now() },
+        { merge: true }
+      ).catch(() => {});
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `movies/${movieId}`);
   }
@@ -763,7 +1168,7 @@ export async function fetchAllUsersAdmin(): Promise<UserProfile[]> {
         subscriptionStatus: String(data.subscriptionStatus || 'free'),
         subscriptionPlanId: String(data.subscriptionPlanId || ''),
         subscriptionPlanName: String(data.subscriptionPlanName || ''),
-        subscriptionExpiresAt: Number(data.subscriptionExpiresAt) || 0,
+        subscriptionExpiresAt: normalizeTimestampMs(data.subscriptionExpiresAt),
         accountStatus: String(data.accountStatus || 'active'),
       };
     });
@@ -775,7 +1180,7 @@ export async function fetchAllUsersAdmin(): Promise<UserProfile[]> {
 export async function fetchAllSubscriptionsAdmin(): Promise<SubscriptionRecord[]> {
   try {
     const snap = await getDocs(collection(db, 'subscriptions'));
-    return snap.docs.map((d) => {
+    const list = snap.docs.map((d) => {
       const data = d.data();
       return {
         id: d.id,
@@ -783,13 +1188,19 @@ export async function fetchAllSubscriptionsAdmin(): Promise<SubscriptionRecord[]
         userEmail: String(data.userEmail || ''),
         planId: String(data.planId || ''),
         planName: String(data.planName || ''),
-        priceUgx: Number(data.priceUgx) || 0,
+        priceUgx: Number(data.priceUgx ?? data.priceTzs ?? data.amount) || 0,
         durationDays: Number(data.durationDays) || 30,
         status: String(data.status || 'pending'),
         paymentVerified: Boolean(data.paymentVerified),
         paymentReference: String(data.paymentReference || ''),
+        paymentMethod: data.paymentMethod ? String(data.paymentMethod) : undefined,
+        phoneNumber: data.phoneNumber ? String(data.phoneNumber) : undefined,
+        createdAt: normalizeTimestampMs(data.createdAt),
+        expiresAt: normalizeTimestampMs(data.expiresAt),
       };
     });
+    list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'subscriptions');
   }
@@ -808,6 +1219,8 @@ export async function activateSubscriptionAdmin(
       batch.update(doc(db, 'subscriptions', sub.id), {
         status: 'active',
         paymentVerified: true,
+        expiresAt,
+        updatedAt: Date.now(),
       });
     } else {
       const newSubRef = doc(collection(db, 'subscriptions'));
@@ -821,6 +1234,8 @@ export async function activateSubscriptionAdmin(
         status: 'active',
         paymentVerified: true,
         paymentReference,
+        createdAt: Date.now(),
+        expiresAt,
       });
     }
     batch.set(
@@ -888,9 +1303,63 @@ export async function deleteNotificationAdmin(notificationId: string): Promise<v
   }
 }
 
-export async function saveAppSettingsAdmin(settings: AppSettings): Promise<void> {
+export async function purgeOrphanedNotificationsAdmin(
+  validMovieIds: Set<string>
+): Promise<number> {
   try {
-    await setDoc(doc(db, 'app_settings', 'main'), settings, { merge: true });
+    const snap = await getDocs(collection(db, 'notifications'));
+    const orphanRefs = snap.docs
+      .filter((d) => {
+        const movieId = String(d.data().movieId || '').trim();
+        return movieId !== '' && !validMovieIds.has(movieId);
+      })
+      .map((d) => d.ref);
+
+    for (let i = 0; i < orphanRefs.length; i += 400) {
+      const batch = writeBatch(db);
+      orphanRefs.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+      await batch.commit();
+    }
+    return orphanRefs.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'notifications');
+  }
+}
+
+export async function saveAppSettingsAdmin(settings: AppSettings): Promise<void> {
+  const payload: Record<string, unknown> = {
+    appName: settings.appName,
+    logoText: settings.logoText,
+    logoUrl: settings.logoUrl || '',
+    featuredMovieId: settings.featuredMovieId,
+    featuredBadge: settings.featuredBadge,
+    announcementBanner: settings.announcementBanner,
+    showSeriesSection: settings.showSeriesSection,
+    showPopularSection: settings.showPopularSection,
+    showRomanceSection: settings.showRomanceSection,
+    showRecentSection: settings.showRecentSection,
+    showRecommendedSection: settings.showRecommendedSection,
+    supportEmail: settings.supportEmail,
+    lipaNamba: settings.lipaNamba || '',
+    paymentNetwork: settings.paymentNetwork || '',
+    paymentAccountName: settings.paymentAccountName || '',
+    paymentInstructions: settings.paymentInstructions || '',
+    whatsappNumber: settings.whatsappNumber || '',
+    updatedAt: Date.now(),
+  };
+  if (Array.isArray(settings.subscriptionPlans) && settings.subscriptionPlans.length > 0) {
+    payload.subscriptionPlans = settings.subscriptionPlans.map((p) => ({
+      planId: p.planId,
+      planName: p.planName,
+      priceTzs: Number(p.priceTzs) || 0,
+      durationDays: Number(p.durationDays) || 30,
+      features: Array.isArray(p.features) ? p.features : [],
+      highlighted: Boolean(p.highlighted),
+      badge: p.badge || '',
+    }));
+  }
+  try {
+    await setDoc(doc(db, 'app_settings', 'main'), payload, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'app_settings/main');
   }

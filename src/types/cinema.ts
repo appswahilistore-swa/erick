@@ -25,6 +25,10 @@ export interface Movie {
   seasonCount: number;
   djName: string;
   qualityLabel: QualityLabel;
+  bunnyVideoId?: string;
+  bunnyLibraryId?: string;
+  bunnyVideoStatus?: string;
+  isDeleted?: boolean;
 }
 
 export interface Episode {
@@ -104,6 +108,10 @@ export interface SubscriptionRecord {
   status: string;
   paymentVerified: boolean;
   paymentReference: string;
+  paymentMethod?: string;
+  phoneNumber?: string;
+  createdAt?: number;
+  expiresAt?: number;
 }
 
 export interface DownloadRecord {
@@ -134,6 +142,7 @@ export interface NotificationItem {
 export interface AppSettings {
   appName: string;
   logoText: string;
+  logoUrl?: string;
   featuredMovieId: string;
   featuredBadge: string;
   announcementBanner: string;
@@ -143,6 +152,12 @@ export interface AppSettings {
   showRecentSection: boolean;
   showRecommendedSection: boolean;
   supportEmail: string;
+  lipaNamba?: string;
+  paymentNetwork?: string;
+  paymentAccountName?: string;
+  paymentInstructions?: string;
+  whatsappNumber?: string;
+  subscriptionPlans?: SubscriptionPlanOption[];
 }
 
 export interface AdminRecord {
@@ -158,6 +173,14 @@ export interface SubscriptionPlanOption {
   durationDays: number;
   features: string[];
   highlighted?: boolean;
+  badge?: string;
+}
+
+export interface PlaylistItem {
+  itemId: string;
+  itemLabel: string;
+  streamUrl: string;
+  downloadUrl: string;
 }
 
 export interface PlaybackSession {
@@ -167,10 +190,6 @@ export interface PlaybackSession {
   streamUrl: string;
   downloadUrl: string;
   initialPositionMs: number;
-  nextItem?: {
-    itemId: string;
-    itemLabel: string;
-    streamUrl: string;
-    downloadUrl: string;
-  } | null;
+  nextItem?: PlaylistItem | null;
+  playlist?: PlaylistItem[];
 }

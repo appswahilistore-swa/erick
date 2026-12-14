@@ -15,6 +15,8 @@ import {
   Movie,
   MoviePart,
   PlaybackSession,
+  PlaylistItem,
+  SubscriptionRecord,
   UserProfile,
   ViewingHistoryItem,
 } from '../types/cinema';
@@ -24,20 +26,26 @@ import {
 } from '../lib/cinemaService';
 import {
   getDjBadgeColor,
+  hasActiveCinemaPass,
   HERO_FALLBACK_IMAGE,
+  isDirectDownloadableUrl,
   normalizeQualityLabel,
-  resolveDirectDownloadUrl,
-  resolveMediaImageUrl,
+  resolveAsyncMediaUrl,
   triggerDeviceDownload,
 } from '../lib/mediaUtils';
+import { PosterCard } from './PosterCard';
+import { ResolvedImage } from './ResolvedImage';
 
 interface MovieDetailModalProps {
   movie: Movie | null;
+  allMovies: Movie[];
   userProfile: UserProfile | null;
+  subscriptions: SubscriptionRecord[];
   isSignedIn: boolean;
   isFavorite: boolean;
   viewingHistory: ViewingHistoryItem[];
   onClose: () => void;
+  onSelectMovie: (movie: Movie) => void;
   onToggleFavorite: (movie: Movie) => void;
   onPlay: (session: PlaybackSession) => void;
   onRecordDownload: (
@@ -51,11 +59,14 @@ interface MovieDetailModalProps {
 
 export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   movie,
+  allMovies,
   userProfile,
+  subscriptions,
   isSignedIn,
   isFavorite,
   viewingHistory,
   onClose,
+  onSelectMovie,
   onToggleFavorite,
   onPlay,
   onRecordDownload,
@@ -67,11 +78,9 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [loadingSubItems, setLoadingSubItems] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
-  const [backdropFailed, setBackdropFailed] = useState(false);
 
   useEffect(() => {
     if (!movie) return;
-    setBackdropFailed(false);
     setLoadingSubItems(true);
     Promise.all([
       fetchMovieEpisodes(movie.id, false),
@@ -100,23 +109,68 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
     [episodes, selectedSeason]
   );
 
+  const episodePlaylist: PlaylistItem[] = useMemo(
+    () =>
+      movie
+        ? episodes.map((e) => ({
+            itemId: e.id,
+            itemLabel: `S${e.seasonNumber} E${e.episodeNumber} · ${e.title}`,
+            streamUrl: e.streamUrl || movie.streamUrl,
+            downloadUrl: e.downloadUrl || movie.downloadUrl,
+          }))
+        : [],
+    [episodes, movie]
+  );
+
+  const partsPlaylist: PlaylistItem[] = useMemo(
+    () =>
+      movie
+        ? parts.map((p) => ({
+            itemId: p.id,
+            itemLabel: `Part ${p.partNumber} · ${p.title}`,
+            streamUrl: p.streamUrl || movie.streamUrl,
+            downloadUrl: p.downloadUrl || movie.downloadUrl,
+          }))
+        : [],
+    [parts, movie]
+  );
+
+  const relatedMovies = useMemo(() => {
+    if (!movie) return [];
+    const catSet = new Set(movie.categories.map((c) => c.toLowerCase()));
+    const djLower = (movie.djName || '').toLowerCase();
+
+    return allMovies
+      .filter((m) => m.id !== movie.id)
+      .map((m) => {
+        let score = 0;
+        if (m.contentType === movie.contentType) score += 1;
+        if (djLower && (m.djName || '').toLowerCase() === djLower) score += 2;
+        m.categories.forEach((c) => {
+          if (catSet.has(c.toLowerCase())) score += 3;
+        });
+        return { movie: m, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort(
+        (a, b) =>
+          b.score - a.score || (b.movie.rating || 0) - (a.movie.rating || 0)
+      )
+      .slice(0, 6)
+      .map((x) => x.movie);
+  }, [movie, allMovies]);
+
   if (!movie) return null;
 
-  const hasActivePass =
-    userProfile?.subscriptionStatus?.toLowerCase() === 'active' &&
-    (!userProfile.subscriptionExpiresAt ||
-      userProfile.subscriptionExpiresAt > Date.now());
+  const hasActivePass = hasActiveCinemaPass(userProfile, subscriptions);
 
   const isLocked = movie.requiresSubscription && !hasActivePass;
+  const canDownloadMain = isDirectDownloadableUrl(movie.downloadUrl, movie.streamUrl);
   const djLabel = movie.djName?.trim() || 'DJ World';
   const djColor = getDjBadgeColor(djLabel);
   const quality = normalizeQualityLabel(movie.qualityLabel);
 
-  const backdropSrc =
-    resolveMediaImageUrl(movie.backdropUrl) ||
-    resolveMediaImageUrl(movie.posterUrl) ||
-    HERO_FALLBACK_IMAGE;
-  const posterSrc = resolveMediaImageUrl(movie.posterUrl);
+  const backdropRaw = movie.backdropUrl || movie.posterUrl || HERO_FALLBACK_IMAGE;
 
   const latestHistory = viewingHistory.find((h) => h.movieId === movie.id);
 
@@ -125,7 +179,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
     itemLabel: string,
     streamUrl: string,
     downloadUrl: string,
-    nextItem?: PlaybackSession['nextItem']
+    playlist?: PlaylistItem[]
   ) => {
     if (isLocked) {
       if (!isSignedIn) {
@@ -140,6 +194,13 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       (h) => h.movieId === movie.id && h.itemId === itemId
     );
 
+    const activePlaylist = playlist || [];
+    const idx = activePlaylist.findIndex((p) => p.itemId === itemId);
+    const nextItem =
+      idx >= 0 && idx + 1 < activePlaylist.length
+        ? activePlaylist[idx + 1]
+        : null;
+
     onPlay({
       movie,
       itemId,
@@ -147,7 +208,8 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       streamUrl,
       downloadUrl,
       initialPositionMs: hist?.positionMs || 0,
-      nextItem: nextItem || null,
+      nextItem,
+      playlist: activePlaylist,
     });
   };
 
@@ -157,21 +219,12 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
         (latestHistory &&
           episodes.find((e) => e.id === latestHistory.itemId)) ||
         episodes[0];
-      const idx = episodes.findIndex((e) => e.id === targetEp.id);
-      const nextEp = idx >= 0 && idx + 1 < episodes.length ? episodes[idx + 1] : null;
       handlePlayItem(
         targetEp.id,
         `S${targetEp.seasonNumber} E${targetEp.episodeNumber} · ${targetEp.title}`,
         targetEp.streamUrl || movie.streamUrl,
         targetEp.downloadUrl || movie.downloadUrl,
-        nextEp
-          ? {
-              itemId: nextEp.id,
-              itemLabel: `S${nextEp.seasonNumber} E${nextEp.episodeNumber} · ${nextEp.title}`,
-              streamUrl: nextEp.streamUrl || movie.streamUrl,
-              downloadUrl: nextEp.downloadUrl || movie.downloadUrl,
-            }
-          : null
+        episodePlaylist
       );
       return;
     }
@@ -180,21 +233,12 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       const targetPart =
         (latestHistory && parts.find((p) => p.id === latestHistory.itemId)) ||
         parts[0];
-      const idx = parts.findIndex((p) => p.id === targetPart.id);
-      const nextPart = idx >= 0 && idx + 1 < parts.length ? parts[idx + 1] : null;
       handlePlayItem(
         targetPart.id,
         `Part ${targetPart.partNumber} · ${targetPart.title}`,
         targetPart.streamUrl || movie.streamUrl,
         targetPart.downloadUrl || movie.downloadUrl,
-        nextPart
-          ? {
-              itemId: nextPart.id,
-              itemLabel: `Part ${nextPart.partNumber} · ${nextPart.title}`,
-              streamUrl: nextPart.streamUrl || movie.streamUrl,
-              downloadUrl: nextPart.downloadUrl || movie.downloadUrl,
-            }
-          : null
+        partsPlaylist
       );
       return;
     }
@@ -213,7 +257,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       else onOpenSubscriptions();
       return;
     }
-    const finalUrl = resolveDirectDownloadUrl(dlUrl, streamUrl);
+    const finalUrl = await resolveAsyncMediaUrl(dlUrl, 'download', streamUrl);
     if (!finalUrl) return;
     triggerDeviceDownload(finalUrl, `${movie.title} - ${itemLabel}.mp4`);
     if (isSignedIn) {
@@ -251,11 +295,10 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       <div className="mx-auto min-h-screen max-w-5xl bg-[#0A0A0E] pb-16 sm:my-6 sm:min-h-0 sm:rounded-3xl sm:border sm:border-white/10 sm:overflow-hidden shadow-2xl">
         {/* Top Backdrop Hero */}
         <div className="relative h-64 sm:h-96 w-full overflow-hidden bg-[#13141A]">
-          <img
-            src={backdropFailed ? HERO_FALLBACK_IMAGE : backdropSrc}
+          <ResolvedImage
+            src={backdropRaw}
+            fallbackSrc={HERO_FALLBACK_IMAGE}
             alt={movie.title}
-            referrerPolicy="no-referrer"
-            onError={() => setBackdropFailed(true)}
             className="h-full w-full object-cover"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0E] via-[#0A0A0E]/60 to-black/30" />
@@ -275,18 +318,16 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
           <div className="flex flex-col sm:flex-row gap-5 sm:items-end">
             {/* Poster Thumbnail */}
             <div className="relative w-28 sm:w-36 aspect-[2/3] shrink-0 overflow-hidden rounded-xl border border-white/15 bg-[#13141A] shadow-xl">
-              {posterSrc ? (
-                <img
-                  src={posterSrc}
-                  alt={movie.title}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center">
-                  <Film className="w-8 h-8 text-[#E5B84B]/60" />
-                </div>
-              )}
+              <ResolvedImage
+                src={movie.posterUrl}
+                alt={movie.title}
+                className="h-full w-full object-cover"
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center">
+                    <Film className="w-8 h-8 text-[#E5B84B]/60" />
+                  </div>
+                }
+              />
               <span
                 style={{ backgroundColor: djColor }}
                 className="absolute top-1.5 left-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold text-white"
@@ -321,6 +362,14 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                 <span>{quality}</span>
                 <span aria-hidden="true">·</span>
                 <span>{djLabel}</span>
+                {movie.downloadCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      {movie.downloadCount.toLocaleString()} downloads
+                    </span>
+                  </>
+                )}
               </div>
 
               <h1 className="mt-2 text-2xl sm:text-4xl font-bold tracking-tight text-white text-balance">
@@ -399,7 +448,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
               )}
             </button>
 
-            {(movie.downloadUrl || movie.streamUrl) && (
+            {canDownloadMain && (
               <button
                 type="button"
                 onClick={() =>
@@ -479,13 +528,8 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
               </div>
 
               <div className="mt-4 space-y-3">
-                {visibleEpisodes.map((ep, index) => {
-                  const thumb =
-                    resolveMediaImageUrl(ep.thumbnailUrl) || posterSrc;
-                  const nextEp =
-                    index + 1 < visibleEpisodes.length
-                      ? visibleEpisodes[index + 1]
-                      : null;
+                {visibleEpisodes.map((ep) => {
+                  const thumbRaw = ep.thumbnailUrl || movie.posterUrl;
                   const label = `S${ep.seasonNumber} E${ep.episodeNumber} · ${ep.title}`;
 
                   return (
@@ -499,32 +543,23 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                           handlePlayItem(
                             ep.id,
                             label,
-                            ep.streamUrl,
-                            ep.downloadUrl,
-                            nextEp
-                              ? {
-                                  itemId: nextEp.id,
-                                  itemLabel: `S${nextEp.seasonNumber} E${nextEp.episodeNumber} · ${nextEp.title}`,
-                                  streamUrl: nextEp.streamUrl,
-                                  downloadUrl: nextEp.downloadUrl,
-                                }
-                              : null
+                            ep.streamUrl || movie.streamUrl,
+                            ep.downloadUrl || movie.downloadUrl,
+                            episodePlaylist
                           )
                         }
                         className="relative aspect-video w-full sm:w-40 shrink-0 overflow-hidden rounded-xl bg-black/50 group"
                       >
-                        {thumb ? (
-                          <img
-                            src={thumb}
-                            alt={ep.title}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center">
-                            <Film className="w-6 h-6 text-white/40" />
-                          </div>
-                        )}
+                        <ResolvedImage
+                          src={thumbRaw}
+                          alt={ep.title}
+                          className="h-full w-full object-cover"
+                          fallback={
+                            <div className="flex h-full w-full items-center justify-center">
+                              <Film className="w-6 h-6 text-white/40" />
+                            </div>
+                          }
+                        />
                         <div className="absolute inset-0 flex items-center justify-center bg-black/40 group-hover:bg-black/20 transition-colors">
                           <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#E5B84B] text-[#0A0A0E]">
                             <Play className="w-4 h-4 fill-current ml-0.5" />
@@ -561,31 +596,27 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                             handlePlayItem(
                               ep.id,
                               label,
-                              ep.streamUrl,
-                              ep.downloadUrl,
-                              nextEp
-                                ? {
-                                    itemId: nextEp.id,
-                                    itemLabel: `S${nextEp.seasonNumber} E${nextEp.episodeNumber} · ${nextEp.title}`,
-                                    streamUrl: nextEp.streamUrl,
-                                    downloadUrl: nextEp.downloadUrl,
-                                  }
-                                : null
+                              ep.streamUrl || movie.streamUrl,
+                              ep.downloadUrl || movie.downloadUrl,
+                              episodePlaylist
                             )
                           }
                           className="min-h-[44px] rounded-xl bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-[#E5B84B] hover:text-[#0A0A0E] transition-colors"
                         >
                           Play
                         </button>
-                        {(ep.downloadUrl || ep.streamUrl) && (
+                        {isDirectDownloadableUrl(
+                          ep.downloadUrl || movie.downloadUrl,
+                          ep.streamUrl || movie.streamUrl
+                        ) && (
                           <button
                             type="button"
                             onClick={() =>
                               handleDownload(
                                 ep.id,
                                 label,
-                                ep.downloadUrl,
-                                ep.streamUrl
+                                ep.downloadUrl || movie.downloadUrl,
+                                ep.streamUrl || movie.streamUrl
                               )
                             }
                             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-white/15 bg-white/5 text-white/85 hover:bg-white/10"
@@ -607,9 +638,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
             <div className="mt-8 border-t border-white/10 pt-6">
               <h2 className="text-lg font-bold text-white">Parts</h2>
               <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {parts.map((part, idx) => {
-                  const nextPart =
-                    idx + 1 < parts.length ? parts[idx + 1] : null;
+                {parts.map((part) => {
                   const label = `Part ${part.partNumber} · ${part.title}`;
                   return (
                     <div
@@ -632,16 +661,9 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                             handlePlayItem(
                               part.id,
                               label,
-                              part.streamUrl,
-                              part.downloadUrl,
-                              nextPart
-                                ? {
-                                    itemId: nextPart.id,
-                                    itemLabel: `Part ${nextPart.partNumber} · ${nextPart.title}`,
-                                    streamUrl: nextPart.streamUrl,
-                                    downloadUrl: nextPart.downloadUrl,
-                                  }
-                                : null
+                              part.streamUrl || movie.streamUrl,
+                              part.downloadUrl || movie.downloadUrl,
+                              partsPlaylist
                             )
                           }
                           className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl bg-[#E5B84B] px-3.5 py-2 text-xs font-bold text-[#0A0A0E] hover:bg-[#d4a537]"
@@ -649,15 +671,18 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                           <Play className="w-3.5 h-3.5 fill-current" />
                           <span>Play</span>
                         </button>
-                        {(part.downloadUrl || part.streamUrl) && (
+                        {isDirectDownloadableUrl(
+                          part.downloadUrl || movie.downloadUrl,
+                          part.streamUrl || movie.streamUrl
+                        ) && (
                           <button
                             type="button"
                             onClick={() =>
                               handleDownload(
                                 part.id,
                                 label,
-                                part.downloadUrl,
-                                part.streamUrl
+                                part.downloadUrl || movie.downloadUrl,
+                                part.streamUrl || movie.streamUrl
                               )
                             }
                             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border border-white/15 bg-white/5 text-white/85 hover:bg-white/10"
@@ -670,6 +695,24 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {/* More Like This (Related Titles) */}
+          {relatedMovies.length > 0 && (
+            <div className="mt-9 border-t border-white/10 pt-6">
+              <h2 className="text-lg font-bold text-white mb-4">
+                More Like This
+              </h2>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3.5">
+                {relatedMovies.map((rel) => (
+                  <PosterCard
+                    key={rel.id}
+                    movie={rel}
+                    onSelect={onSelectMovie}
+                  />
+                ))}
               </div>
             </div>
           )}
