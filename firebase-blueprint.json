@@ -1,0 +1,255 @@
+{
+  "entities": {
+    "Movie": {
+      "title": "Movie",
+      "description": "A movie or series catalog entry synced with the Android platform.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "posterUrl": { "type": "string", "maxLength": 2000 },
+        "backdropUrl": { "type": "string", "maxLength": 2000 },
+        "streamUrl": { "type": "string", "maxLength": 2000 },
+        "downloadUrl": { "type": "string", "maxLength": 2000 },
+        "releaseYear": { "type": "number" },
+        "categories": { "type": "array" },
+        "duration": { "type": "string", "maxLength": 60 },
+        "rating": { "type": "number" },
+        "cast": { "type": "array" },
+        "isPublished": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "isPopular": { "type": "boolean" },
+        "isRecommended": { "type": "boolean" },
+        "requiresSubscription": { "type": "boolean" },
+        "downloadCount": { "type": "number" },
+        "contentType": { "type": "string", "enum": ["movie", "series"] },
+        "partCount": { "type": "number" },
+        "seasonCount": { "type": "number" },
+        "djName": { "type": "string", "maxLength": 80 },
+        "qualityLabel": { "type": "string", "enum": ["FHD", "HD", "4K", "SD"] }
+      },
+      "required": ["title", "contentType", "isPublished"]
+    },
+    "Episode": {
+      "title": "Episode",
+      "description": "A series episode under a movie/series document.",
+      "type": "object",
+      "properties": {
+        "seasonNumber": { "type": "number" },
+        "episodeNumber": { "type": "number" },
+        "title": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "duration": { "type": "string", "maxLength": 60 },
+        "thumbnailUrl": { "type": "string", "maxLength": 2000 },
+        "streamUrl": { "type": "string", "maxLength": 2000 },
+        "downloadUrl": { "type": "string", "maxLength": 2000 },
+        "isPublished": { "type": "boolean" }
+      },
+      "required": ["seasonNumber", "episodeNumber", "title"]
+    },
+    "Part": {
+      "title": "Part",
+      "description": "A movie part under a movie document.",
+      "type": "object",
+      "properties": {
+        "partNumber": { "type": "number" },
+        "title": { "type": "string", "maxLength": 240 },
+        "duration": { "type": "string", "maxLength": 60 },
+        "streamUrl": { "type": "string", "maxLength": 2000 },
+        "downloadUrl": { "type": "string", "maxLength": 2000 },
+        "isPublished": { "type": "boolean" }
+      },
+      "required": ["partNumber", "title"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Genre or content category.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 80 },
+        "displayOrder": { "type": "number" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["name", "displayOrder", "isActive"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account and subscription state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 240 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoUrl": { "type": "string", "maxLength": 2000 },
+        "phoneNumber": { "type": "string", "maxLength": 40 },
+        "subscriptionStatus": { "type": "string", "maxLength": 40 },
+        "subscriptionPlanId": { "type": "string", "maxLength": 80 },
+        "subscriptionPlanName": { "type": "string", "maxLength": 120 },
+        "subscriptionExpiresAt": { "type": "number" },
+        "accountStatus": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["userId", "email"]
+    },
+    "ViewingHistoryItem": {
+      "title": "ViewingHistoryItem",
+      "description": "User playback resume record.",
+      "type": "object",
+      "properties": {
+        "movieId": { "type": "string", "maxLength": 128 },
+        "movieTitle": { "type": "string", "maxLength": 240 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "itemLabel": { "type": "string", "maxLength": 120 },
+        "posterUrl": { "type": "string", "maxLength": 2000 },
+        "positionMs": { "type": "number" },
+        "durationMs": { "type": "number" },
+        "watchedAt": { "type": "number" }
+      },
+      "required": ["movieId", "positionMs", "durationMs", "watchedAt"]
+    },
+    "FavoriteItem": {
+      "title": "FavoriteItem",
+      "description": "User saved My List item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "movieId": { "type": "string", "maxLength": 128 },
+        "movieTitle": { "type": "string", "maxLength": 240 },
+        "posterUrl": { "type": "string", "maxLength": 2000 },
+        "releaseYear": { "type": "number" },
+        "rating": { "type": "number" },
+        "genre": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["userId", "movieId", "movieTitle"]
+    },
+    "SubscriptionRecord": {
+      "title": "SubscriptionRecord",
+      "description": "TZS subscription pass purchase/activation record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 240 },
+        "planId": { "type": "string", "maxLength": 80 },
+        "planName": { "type": "string", "maxLength": 120 },
+        "priceUgx": { "type": "number" },
+        "durationDays": { "type": "number" },
+        "status": { "type": "string", "maxLength": 40 },
+        "paymentVerified": { "type": "boolean" },
+        "paymentReference": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["userId", "planId", "planName", "priceUgx", "durationDays", "status"]
+    },
+    "DownloadRecord": {
+      "title": "DownloadRecord",
+      "description": "User download tracking record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "movieId": { "type": "string", "maxLength": 128 },
+        "movieTitle": { "type": "string", "maxLength": 240 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "itemLabel": { "type": "string", "maxLength": 120 },
+        "posterUrl": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "maxLength": 40 },
+        "bytesDownloaded": { "type": "number" },
+        "totalBytes": { "type": "number" }
+      },
+      "required": ["userId", "movieId", "movieTitle", "status"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Global or targeted user notification.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "type": { "type": "string", "maxLength": 60 },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "movieId": { "type": "string", "maxLength": 128 },
+        "movieTitle": { "type": "string", "maxLength": 240 },
+        "posterUrl": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["title", "message", "type"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global platform configuration.",
+      "type": "object",
+      "properties": {
+        "appName": { "type": "string", "maxLength": 80 },
+        "logoText": { "type": "string", "maxLength": 80 },
+        "featuredMovieId": { "type": "string", "maxLength": 128 },
+        "featuredBadge": { "type": "string", "maxLength": 60 },
+        "announcementBanner": { "type": "string", "maxLength": 400 },
+        "showSeriesSection": { "type": "boolean" },
+        "showPopularSection": { "type": "boolean" },
+        "showRomanceSection": { "type": "boolean" },
+        "showRecentSection": { "type": "boolean" },
+        "showRecommendedSection": { "type": "boolean" },
+        "supportEmail": { "type": "string", "maxLength": 240 }
+      },
+      "required": ["appName"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Admin verification record.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 240 },
+        "setupCompleted": { "type": "boolean" }
+      },
+      "required": ["adminUid", "email", "setupCompleted"]
+    }
+  },
+  "firestore": {
+    "/movies/{movieId}": {
+      "schema": { "$ref": "#/entities/Movie" },
+      "description": "Movies and series catalog."
+    },
+    "/movies/{movieId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/Episode" },
+      "description": "Series episodes."
+    },
+    "/movies/{movieId}/parts/{partId}": {
+      "schema": { "$ref": "#/entities/Part" },
+      "description": "Multi-part movie parts."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Active genres and categories."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles and subscription status."
+    },
+    "/users/{uid}/viewing_history/{historyId}": {
+      "schema": { "$ref": "#/entities/ViewingHistoryItem" },
+      "description": "Playback resume history."
+    },
+    "/favorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/FavoriteItem" },
+      "description": "Saved favorites (My List)."
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/SubscriptionRecord" },
+      "description": "TZS subscription requests and passes."
+    },
+    "/downloads/{downloadId}": {
+      "schema": { "$ref": "#/entities/DownloadRecord" },
+      "description": "Download records per user."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Platform notifications."
+    },
+    "/app_settings/{docId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Main platform settings."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin records."
+    }
+  }
+}

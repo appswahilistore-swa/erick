@@ -1,0 +1,6 @@
+{
+  "name": "WORLD MOVIE",
+  "description": "Stream movies and series with DJ narration, offline downloads, and synchronized viewing history across iPhone and desktop.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

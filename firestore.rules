@@ -1,0 +1,116 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'appswahilistore@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    match /movies/{movieId} {
+      allow get: if isValidId(movieId) && (resource.data.isPublished == true || isAdmin());
+      allow list: if resource.data.isPublished == true || isAdmin();
+      allow create, delete: if isAdmin() && isValidId(movieId);
+      allow update: if isValidId(movieId) && (
+        isAdmin() ||
+        (isVerified() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['downloadCount']))
+      );
+
+      match /episodes/{episodeId} {
+        allow get: if isValidId(movieId) && isValidId(episodeId) && (resource.data.isPublished == true || isAdmin());
+        allow list: if resource.data.isPublished == true || isAdmin();
+        allow create, update, delete: if isAdmin() && isValidId(movieId) && isValidId(episodeId);
+      }
+
+      match /parts/{partId} {
+        allow get: if isValidId(movieId) && isValidId(partId) && (resource.data.isPublished == true || isAdmin());
+        allow list: if resource.data.isPublished == true || isAdmin();
+        allow create, update, delete: if isAdmin() && isValidId(movieId) && isValidId(partId);
+      }
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (resource.data.isActive == true || isAdmin());
+      allow list: if resource.data.isActive == true || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /app_settings/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(docId);
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isOwner(uid) && request.resource.data.userId == request.auth.uid;
+      allow update: if isVerified() && isValidId(uid) && (
+        isAdmin() ||
+        (isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoUrl', 'phoneNumber']))
+      );
+      allow delete: if isAdmin() && isValidId(uid);
+
+      match /viewing_history/{historyId} {
+        allow get: if isValidId(uid) && isValidId(historyId) && (isOwner(uid) || isAdmin());
+        allow list: if isOwner(uid) || isAdmin();
+        allow create, update, delete: if isVerified() && isValidId(uid) && isValidId(historyId) && (isOwner(uid) || isAdmin());
+      }
+    }
+
+    match /favorites/{favoriteId} {
+      allow get: if isValidId(favoriteId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(favoriteId) && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isVerified() && isValidId(favoriteId) && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(subscriptionId) && request.resource.data.userId == request.auth.uid && request.resource.data.paymentVerified == false;
+      allow update, delete: if isAdmin() && isValidId(subscriptionId);
+    }
+
+    match /downloads/{downloadId} {
+      allow get: if isValidId(downloadId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(downloadId) && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isVerified() && isValidId(downloadId) && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (resource.data.targetUserId == '' || resource.data.targetUserId == 'all' || resource.data.targetUserId == null || (isSignedIn() && resource.data.targetUserId == request.auth.uid) || isAdmin());
+      allow list: if resource.data.targetUserId == '' || resource.data.targetUserId == 'all' || resource.data.targetUserId == null || (isSignedIn() && resource.data.targetUserId == request.auth.uid) || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(notificationId);
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isVerified() && isValidId(uid) && request.auth.token.email == 'appswahilistore@gmail.com' && request.auth.uid == uid;
+      allow delete: if false;
+    }
+  }
+}
